@@ -34,6 +34,8 @@ BLOCKED_ADDRESSES = [
     "3308 S Mariana Cir",    # Tempe 85282 - lease out 2026-09-02 ($3,249)
     "1407 W Glenrosa Ave",   # Phoenix 85013 - rented (Alex confirmed 2026-10-05)
     "220 N 22nd Pl",         # Mesa 85213 #2094 - off market 2026-11-11, owner cancelling management
+    "30209 N Yucca Dr",      # Florence 85132 - lease 5171 fully executed 2026-11-02, move-in 11/4 (added by the 11/14 audit)
+    "1018 E Marigold Ln",    # lease fully executed 2026-11-06, move-in 12/12, Zillow off market (added by the 11/14 audit)
 ]
 
 
