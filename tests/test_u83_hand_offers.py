@@ -173,7 +173,7 @@ def test_hand_offer_parser(text, want):
     ("Yes, will be there", _cls("accept_offer", [])),
 ])
 def test_confirmation_of_booked_tour_is_quiet(monkeypatch, text, cls):
-    msgs = [{"id": "a-1", "from": "alex", "text": T.showing_reminder_2h(
+    msgs = [{"id": "a-1", "from": "alex", "text": T.showing_reminder_soon(
                 "Jose", ADDR, "today, Friday, November 20, at 6:00 PM",
                 "Jace Johnson"), "at": datetime(2026, 11, 20, 13, 30, tzinfo=AZ)},
             {"id": "m-c", "from": "renter", "text": text,
