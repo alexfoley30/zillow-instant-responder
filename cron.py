@@ -5,8 +5,8 @@ Every 20 minutes:
   2. recover stuck `reserved` send docs (Gmail-check then backfill)
   3. stale-lead nudge: waiting-on-renter > 48h -> one nudge EVER per thread
   4. dead-lead close: waiting > 7 days -> CLOSED (no send)
-  5. showing reminders: one the evening before, one ~2h out, each asking the
-     renter to confirm the tour still works (Alex 2026-08-29)
+  5. showing reminder: one, ~3h out, asking the renter to confirm the tour
+     still works (Alex 2026-11-28; the evening-before one is gone)
 
 Nudges are sends, and sends belong to this service - the 3x/day watchdog is
 too coarse for the 48h nudge, which is why this lives in-process.
@@ -29,13 +29,12 @@ TICK_SECONDS = 20 * 60
 NUDGE_AFTER_H = 48
 CLOSE_AFTER_D = 7
 
-# Showing reminders. The evening-before pass opens at 4pm local and stays open
-# until midnight, so a missed tick (Render restart) still catches it - the send
-# lock, not the window, is what stops a second copy.
-REMIND_EVENING_FROM_H = 16
-REMIND_SOON_H = 2
-# A tour booked minutes ago does not need a "coming up in a couple hours" note
-# on top of the confirmation the renter is still reading.
+# One showing reminder, about three hours out. The evening-before one is gone
+# (Alex 2026-11-28: a renter who booked at 1:24pm for the next day got it at
+# 4:11pm, "we sent it right after she booked").
+REMIND_SOON_H = 3
+# A tour booked minutes ago does not need a "coming up today" note on top of
+# the confirmation the renter is still reading.
 REMIND_MIN_AGE_MIN = 90
 
 
@@ -189,16 +188,11 @@ def _nudge_and_close():
 
 
 def reminder_due(start_az, now_az, booked_at_az=None):
-    """Which reminder (if any) this showing is owed right now.
+    """Is this showing owed its reminder right now? "soon" or None.
 
-    Returns "2h" | "day_before" | None. Pure, so the windows are testable
-    without Firestore or Gmail.
-
-    The evening-before pass is a CALENDAR-DAY test, not a 24-hour countdown:
-    Alex asked for "the day before", and a tour booked the same morning has no
-    day before. Showing windows run 10:00-18:30, so a 4pm-onward evening pass
-    and a two-hour-out pass both land at civil hours on their own - no quiet
-    hours logic needed.
+    Pure, so the window is testable without Firestore or Gmail. Showing
+    windows run 10:00-18:30, so three hours out is 7am at the earliest - no
+    quiet hours logic needed.
     """
     if start_az is None or now_az is None:
         return None
@@ -208,10 +202,7 @@ def reminder_due(start_az, now_az, booked_at_az=None):
     if delta <= timedelta(hours=REMIND_SOON_H):
         if booked_at_az and (now_az - booked_at_az) < timedelta(minutes=REMIND_MIN_AGE_MIN):
             return None
-        return "2h"
-    if start_az.date() == (now_az + timedelta(days=1)).date() \
-            and now_az.hour >= REMIND_EVENING_FROM_H:
-        return "day_before"
+        return "soon"
     return None
 
 
@@ -224,14 +215,14 @@ def _as_az(dt):
 
 
 def _showing_reminders():
-    """Ask every booked renter whether their tour still works - once the
-    evening before, once about two hours out (Alex 2026-08-29: an agent
-    driving across the valley for a renter who moved on is the expensive
-    failure). Both are ordinary sends, so they inherit the send lock, the
-    review gate and DRY_RUN for free.
+    """Ask every booked renter whether their tour still works, once, about
+    three hours out (Alex 2026-08-29: an agent driving across the valley for a
+    renter who moved on is the expensive failure; timing Alex 2026-11-28). It
+    is an ordinary send, so it inherits the send lock, the review gate and
+    DRY_RUN for free.
 
     Keyed on event_id, not thread: a reschedule makes a new event and the new
-    showing legitimately earns its own pair of reminders.
+    showing legitimately earns its own reminder.
     """
     import responder  # lazy: avoids circular import at module load
 
@@ -316,13 +307,10 @@ def _showing_reminders():
             log.error("showing agent lookup failed %s: %s", event_id, e)
         agent_name = agent_name or "Alex Foley"
         when_human = cal.fmt_showing_time(start_az)
-        if which == "2h":
-            stage = f"reminder_2h__{event_id}"
-            body = T.showing_reminder_2h(first_name, address, when_human, agent_name)
-        else:
-            stage = f"reminder_day__{event_id}"
-            body = T.showing_reminder_day_before(first_name, address, when_human,
-                                                 agent_name)
+        # The key keeps its old name so a showing already reminded before this
+        # change went live is not reminded twice.
+        stage = f"reminder_2h__{event_id}"
+        body = T.showing_reminder_soon(first_name, address, when_human, agent_name)
 
         result = responder.send_stage(thread_id, stage, relay, body, [], [],
                                       {"template": f"showing_reminder_{which}",
