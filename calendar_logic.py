@@ -162,6 +162,19 @@ def slot_acceptable_to_renter(start_az: datetime, declined_iso: list = None,
     return True
 
 
+def renter_can_make(start_az: datetime, facts: dict) -> bool:
+    """slot_acceptable_to_renter, taking the renter-facts bundle whole.
+
+    responder._renter_facts already returns exactly the three keys the
+    validators want (declined_iso / earliest_daily / latest_daily), but every
+    call site used to tear it back apart into three positional arguments. Each
+    new renter fact then meant editing every site, so take the bundle."""
+    facts = facts or {}
+    return slot_acceptable_to_renter(start_az, facts.get("declined_iso"),
+                                     facts.get("earliest_daily"),
+                                     facts.get("latest_daily"))
+
+
 def validate_slot(start_az: datetime, address: str, events: list,
                   bounds: dict = None, now_az: datetime = None,
                   ignore_same_house: bool = False,
