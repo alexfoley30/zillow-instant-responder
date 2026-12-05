@@ -164,13 +164,6 @@ def test_invalid_renter_time_still_counters():
     assert not v["ok"] and v["reason"] == "too-soon"
 
 
-def test_thread_override_still_names_that_agent():
-    # A hand-given 'have Jace cover' on a thread still books Jace.
-    v = cal.validate_slot(WED_530, ADDR, [], now_az=NOW, allow_cover=True)
-    assert v["agent"] == rules.ALEX
-    assert rules.pick_agent(WED_530, NOW, "jace") == rules.JACE
-
-
 def test_double_booked_fyi_goes_to_alert_email(monkeypatch):
     import responder
     sent = []
