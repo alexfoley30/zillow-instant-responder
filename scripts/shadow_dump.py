@@ -19,6 +19,10 @@ RUN IT WITH APPLE PYTHON. This is not a preference:
     facts/gmail_client/llm - they use PEP 604 `X | None` annotations that
     raise TypeError at import on 3.9. The ~30 lines we need from rules.py are
     reimplemented below and must be kept in sync with it.
+    tests/test_shadow_dump_mirror.py is that sync check: it imports both and
+    fails when the copy and rules.py disagree. Both halves of the mirror had
+    already drifted back to bugs rules.py has regression tests for before
+    that test existed (2026-12-05), so run the suite after touching it.
   * Credentials come from the service-account JSON, never ADC (ADC here is
     stale, has no quota_project_id, and hangs ~300s before failing).
 """
@@ -103,19 +107,34 @@ def number_and_core(address):
     return tokens[0], " ".join(core)
 
 
+def _number_present(number, haystack):
+    """Whole-token street-number match: '1641' must not match inside '16413'
+    (mirrors rules._number_present). The substring version this replaced made
+    the audit report a leased-house exposure for every neighbouring address
+    that merely starts with the same digits - the exact bug rules.py fixed
+    and keeps a regression test for."""
+    return re.search(r"\b%s\b" % re.escape(number), haystack) is not None
+
+
 def addr_matches(blocked, address):
     """Fuzzy match, same semantics as rules.is_blocked_address."""
     number, core = number_and_core(blocked)
     if not number or not core:
         return False
     a = (address or "").lower()
-    return number in a and core in a
+    return _number_present(number, a) and core in a
 
 
 def in_window(start):
+    """Mirrors rules.in_window, midnight guard included: a slot whose 30
+    minutes cross into the next day wrapped .time() to 00:00 and passed the
+    close check, so 11:30 PM read as in-window and the audit silently cleared
+    bookings rules.py would reject (round-2 shadow, Lyndsey)."""
     lo, hi = SHOWING_WINDOWS[start.weekday()]
-    end = (start + timedelta(minutes=SHOWING_MINUTES)).time()
-    return lo <= start.time() and end <= hi
+    end_dt = start + timedelta(minutes=SHOWING_MINUTES)
+    if end_dt.date() != start.date():
+        return False
+    return lo <= start.time() and end_dt.time() <= hi
 
 
 # ---- read-only guard ----------------------------------------------------
