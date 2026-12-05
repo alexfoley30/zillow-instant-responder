@@ -310,7 +310,8 @@ def _showing_reminders():
         # The key keeps its old name so a showing already reminded before this
         # change went live is not reminded twice.
         stage = f"reminder_2h__{event_id}"
-        body = T.showing_reminder_soon(first_name, address, when_human, agent_name)
+        body = T.showing_reminder_soon(first_name, address, when_human, agent_name,
+                                        gate_code=responder.gate_code_for(address))
 
         result = responder.send_stage(thread_id, stage, relay, body, [], [],
                                       {"template": f"showing_reminder_{which}",

@@ -103,7 +103,13 @@ def offer_existing(first_name, address, when_human, ack=False, answer=None):
     )
 
 
-def booking_confirmation(first_name, address, when_human, agent_name):
+def _gate_line(gate_code):
+    """Community gate code from the property's fact sheet (Alex 2026-12-05, Night
+    Glow: "include the gate code" the owner texted). Empty when none."""
+    return f"   Gate code: {gate_code}\n" if gate_code else ""
+
+
+def booking_confirmation(first_name, address, when_human, agent_name, gate_code=None):
     """Template 3 - slot booked (new event or folded into an existing one).
     TRIPWIRE: responder's legacy-thread reconstruction greps "You're all set"
     from sent mail - if that phrase changes here, update route_message's
@@ -113,7 +119,8 @@ def booking_confirmation(first_name, address, when_human, agent_name):
     return (
         f"Hi {first_name},\n\n"
         f"You're all set! I've got you booked for {address} at:\n\n"
-        f"   {when_human} (Arizona time)\n\n"
+        f"   {when_human} (Arizona time)\n"
+        f"{_gate_line(gate_code)}\n"
         f"{meet}, so come on by at that time. If something comes up or you need a "
         "different time, just let me know and I'll get you rescheduled.\n\n"
         "You can also start an application here whenever you're ready: "
@@ -373,7 +380,7 @@ def _meet_line(agent_name):
         else f"{agent_name} will meet you there"
 
 
-def showing_reminder_soon(first_name, address, when_human, agent_name):
+def showing_reminder_soon(first_name, address, when_human, agent_name, gate_code=None):
     """The one reminder, sent about three hours out. It ASKS rather than
     announces: the point is to catch the renter who has quietly moved on before
     an agent drives across the valley. Worded apart from booking_confirmation so
@@ -382,7 +389,8 @@ def showing_reminder_soon(first_name, address, when_human, agent_name):
         f"Hi {first_name},\n\n"
         "Your tour is coming up today:\n\n"
         f"   {when_human} (Arizona time)\n"
-        f"   {address}\n\n"
+        f"   {address}\n"
+        f"{_gate_line(gate_code)}\n"
         f"{_meet_line(agent_name)}. Are you still able to make it? Just a yes "
         "or no so nobody ends up waiting around. If something came up, no "
         "problem at all, I'll get you on the calendar another time.\n\n"

@@ -159,6 +159,15 @@ def _renter_facts(doc: dict, cls: dict = None) -> dict:
     }
 
 
+def gate_code_for(address: str) -> str | None:
+    """The community gate code on the property's fact sheet, or None."""
+    try:
+        return rules.gate_code(ledger.get_facts(rules.addr_slug(address)))
+    except Exception as e:  # noqa: BLE001
+        log.error("gate code lookup failed %s: %s", address, e)
+        return None
+
+
 def review_gate(thread_id: str, body: str, template: str,
                 msgs: list = None) -> tuple:
     """Second look before any renter-facing send (2026-08-25): re-read the
@@ -1054,7 +1063,8 @@ def book_accepted_offer(thread_id, doc, first_name, address, relay, message_id) 
             "would_calendar": {"fold": True, "event_id": event_id,
                                "renter": first_name},
             "would_body": T.booking_confirmation(
-                first_name, address, existing["when_human"], agent_name),
+                first_name, address, existing["when_human"], agent_name,
+                gate_code=gate_code_for(address)),
         })
         return "shadowed"
 
@@ -1070,7 +1080,8 @@ def book_accepted_offer(thread_id, doc, first_name, address, relay, message_id) 
             return "skipped:takeover-lost"
 
     body = T.booking_confirmation(first_name, address,
-                                  existing["when_human"], agent_name)
+                                  existing["when_human"], agent_name,
+                                  gate_code=gate_code_for(address))
     ok, why = review_gate(thread_id, body, "booking_fold")
     if not ok:
         ledger.mark_failed(thread_id, stage, f"review-blocked: {why}")
@@ -1658,7 +1669,8 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
                         return "skipped:takeover-lost"
                 agent_name = cal.agent_name_from_event(near["event"])
                 body = _with_lead(T.booking_confirmation(
-                    first_name, address, near["when_human"], agent_name), lead)
+                    first_name, address, near["when_human"], agent_name,
+                    gate_code=gate_code_for(address)), lead)
                 ok, why = review_gate(thread_id, body, "booking_fold_snap")
                 if not ok:
                     ledger.mark_failed(thread_id, stage_probe,
@@ -1725,7 +1737,8 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
                                "agent": agent["name"], "same_day": same_day,
                                "jace_cover": jace_cover},
             "would_body": _with_lead(T.booking_confirmation(
-                first_name, address, when_human, agent["name"]), lead),
+                first_name, address, when_human, agent["name"],
+                gate_code=gate_code_for(address)), lead),
             "would_poke": jace_ping,
         })
         return "shadowed"
@@ -1744,7 +1757,8 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
             return "skipped:takeover-lost"
 
     body = _with_lead(T.booking_confirmation(first_name, address, when_human,
-                                             agent["name"]), lead)
+                                             agent["name"],
+                                             gate_code=gate_code_for(address)), lead)
     ok, why = review_gate(thread_id, body, "booking_new")
     if not ok:
         ledger.mark_failed(thread_id, stage_probe, f"review-blocked: {why}")

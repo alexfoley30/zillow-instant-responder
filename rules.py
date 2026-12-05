@@ -73,6 +73,15 @@ def addr_slug(address: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", street).strip("-")
 
 
+_GATE_RE = re.compile(r"gate code[^:\n]*:\s*(#?\d{3,8})", re.IGNORECASE)
+
+
+def gate_code(facts_md: str | None) -> str | None:
+    """'- Gate code (community gate): #1234 ...' in a fact sheet -> '#1234'."""
+    m = _GATE_RE.search(facts_md or "")
+    return m.group(1) if m else None
+
+
 def is_blocked_address(address: str, blocked_list: list) -> bool:
     a = (address or "").lower()
     for blocked in blocked_list or []:
