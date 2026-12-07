@@ -193,13 +193,11 @@ def away_events(events: list, day_az) -> list:
     return out
 
 
-def away_block_status(events_that_day: list) -> str:
-    """'blocked' or 'clear'. Alex shows every house himself since 2026-10-25
-    ("make all showings for me moving forward. My team ... aren't renting
-    them out"), so any away event on his calendar blocks the day; there is
-    no team cover any more. Renter never hears why - callers phrase it as
-    'booked up'."""
-    return "blocked" if away_events(events_that_day, None) else "clear"
+# Any away event on Alex's calendar blocks the day since 2026-10-25 ("make all
+# showings for me moving forward. My team ... aren't renting them out") - there
+# is no team cover any more. calendar_logic.validate_slot enforces it and
+# returns reason "away-blocked"; the renter never hears why, callers phrase it
+# as "booked up".
 
 
 # ---------------------------------------------------------------- agent pick
