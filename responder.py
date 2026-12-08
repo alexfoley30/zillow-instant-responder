@@ -82,6 +82,9 @@ _AFFIRM_RE = re.compile(
 OFFER_TEMPLATES = ("offer_existing", "offer_existing_p2", "offer_existing_snap",
                    "offer_existing_reply", "propose_times", "counter",
                    "counter_existing")
+# The ones that offer times WE picked (no showing behind them yet): a bare yes
+# right after one of these is a yes to those times.
+PROPOSAL_TEMPLATES = ("propose_times", "counter")
 
 
 def _newer_renter_message_exists(thread_id: str, message_id: str) -> bool:
@@ -754,14 +757,44 @@ def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
         return "no-send:blocked-address"
 
     if intent == "accept_offer":
+        # A yes to the tour they are ALREADY booked for ("Yes we will be
+        # there" to the 3-hour reminder) is a confirmation, never a booking.
+        # Checked first: a booked thread still carries the offer it was booked
+        # from, so it read as a live offer below (Tom, 2026-12-07, Night Glow:
+        # booked 10:00, said yes at 8:16, and the reply drafted put him in the
+        # 11:00 showing).
+        if _confirms_booking(doc, cls, renter_text, now_az, msgs, message_id):
+            return _quiet_confirmation(thread_id)
         # A yes only books against a LIVE offer (Alec 2026-08-23: week-stale
         # BOOKED thread + courtesy text booked him into Jessica's showing).
         if _offer_is_live(doc, now_az):
-            if not doc.get("offered_event_id"):
+            # WHICH offer is the yes for? Before 2026-12-07 any recorded
+            # offered showing won, whatever the renter said and however old
+            # it was. Three Night Glow renters got a confirmation drafted for
+            # a time they never agreed to (the review gate held all three).
+            named = _named_slots(cls, now_az)
+            proposed = _future_proposals(doc, now_az)
+            offered = _offered_start(doc)
+            hit = next((p for p in proposed
+                        if any(_same_slot(n, p) for n in named)), None)
+            if named and not hit and not any(_same_slot(n, offered)
+                                             for n in named):
+                # They named a day and time that is not what we offered
+                # (Tara 12/5: offered the 10:00 showing, "Let's do 11:00 am
+                # Monday"). Book what they said.
+                return _book_named_time(thread_id, doc, first_name, address,
+                                        relay, cls, named, message_id, now_az)
+            if hit or not doc.get("offered_event_id") or (not named and (
+                    doc.get("last_reply_template") in PROPOSAL_TEMPLATES
+                    or (offered is not None and offered <= now_az))):
                 # Proposal-backed offer (propose_times / counter): the yes
                 # books the proposed slot itself through the full validated
                 # path - agent pick, event creation, urgent same-day ping.
-                pick = _pick_proposed_slot(doc, cls, renter_text, now_az)
+                # Times we proposed AFTER an older showing offer are the live
+                # offer, and so are any we proposed once that showing has
+                # come and gone (Ashley 12/7: "Let's do tomorrow at 12!" to
+                # Tuesday 12:00 / 12:30 was drafted as Thursday 10:30).
+                pick = hit or _pick_proposed_slot(doc, cls, renter_text, now_az)
                 if pick:
                     cls_slot = dict(cls)
                     cls_slot["time_candidates"] = [{
@@ -774,10 +807,7 @@ def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
                                               message_id, now_az)
             return book_accepted_offer(thread_id, doc, first_name, address,
                                        relay, message_id)
-        # U83: no offer WE armed - but Alex may have typed one himself, and a
-        # yes on a booked thread is usually "see you then".
-        if _confirms_booking(doc, cls, renter_text, now_az, msgs, message_id):
-            return _quiet_confirmation(thread_id)
+        # U83: no offer WE armed - but Alex may have typed one himself.
         hand = _hand_offer_slot(msgs, message_id, now_az)
         if hand:
             return _book_hand_offer(thread_id, doc, first_name, address, relay,
@@ -1024,27 +1054,127 @@ def _book_hand_offer(thread_id, doc, first_name, address, relay, cls, slot,
     return result
 
 
+def _named_slots(cls, now_az) -> list:
+    """Every exact day + time still ahead of us that the renter named in this
+    message (the extractor's candidates that carry both a date and a time)."""
+    out = []
+    for item in _expand_candidates(cls, now_az):
+        if item["kind"] == "exact" and item["slots"][0] > now_az \
+                and item["slots"][0] not in out:
+            out.append(item["slots"][0])
+    return out
+
+
+def _same_slot(named, ours) -> bool:
+    """The renter's named time is the one we offered: same weekday, same
+    clock time. The date itself is not compared, because the extractor has
+    put a correct "Monday at 10" a week out before."""
+    return (ours is not None and named.weekday() == ours.weekday()
+            and (named.hour, named.minute) == (ours.hour, ours.minute))
+
+
+def _future_proposals(doc, now_az) -> list:
+    """The times we proposed to this renter that have not passed."""
+    out = []
+    for iso in (doc or {}).get("proposed_slots_iso") or []:
+        try:
+            dt = datetime.fromisoformat(iso)
+        except (ValueError, TypeError):
+            continue
+        if dt > now_az:
+            out.append(dt)
+    return out
+
+
+def _offered_start(doc):
+    """When the showing we offered this renter starts, or None when the thread
+    has no offered showing on record."""
+    doc = doc or {}
+    if not doc.get("offered_event_id"):
+        return None
+    try:
+        return datetime.fromisoformat(doc.get("offered_start_iso") or "")
+    except (ValueError, TypeError):
+        return None
+
+
+def _book_named_time(thread_id, doc, first_name, address, relay, cls, named,
+                     message_id, now_az) -> str:
+    """The renter answered an offer with a day and time of their own. A
+    showing already on the calendar at this house at exactly that time takes
+    them (Tara 2026-12-05: Alex told her by hand about Monday's 10:00 and
+    11:00 showings, she wrote "Let's do 11:00 am Monday", and the reply
+    drafted confirmed 10:00, the showing the thread had on record). Otherwise
+    it books like any time a renter proposes, and the showing they passed
+    over is not pushed at them again."""
+    doc = dict(doc or {})
+    try:
+        shows = cal.find_existing_showings(address, limit=10) if address else []
+    except Exception as e:  # noqa: BLE001
+        log.error("named-time showing lookup failed %s: %s", thread_id, e)
+        shows = []
+    for slot in named:
+        hit = next((s for s in shows if s["start_az"] == slot
+                    and s["event"].get("id")), None)
+        if hit:
+            return book_accepted_offer(
+                thread_id, dict(doc, offered_event_id=hit["event"]["id"],
+                                offered_start_iso=slot.isoformat()),
+                first_name, address, relay, message_id)
+    passed_over = list(_renter_facts(doc, cls)["declined_iso"])
+    offered = _offered_start(doc)
+    if offered is not None:
+        passed_over.append(offered.strftime("%Y-%m-%dT%H:%M"))
+    cls_own = dict(cls or {})
+    cls_own["declined_times"] = [
+        {"date": iso[:10], "time": iso[11:16], "after": None, "before": None,
+         "raw": "passed over for their own time"} for iso in passed_over]
+    return book_proposed_time(thread_id, doc, first_name, address, relay,
+                              cls_own, message_id, now_az)
+
+
 def book_accepted_offer(thread_id, doc, first_name, address, relay, message_id) -> str:
     """Renter said yes to the offered existing slot -> fold in + confirm.
-    Books against the EVENT THAT WAS OFFERED when the thread recorded one -
-    the soonest showing is only the fallback (audit 8/25: a showing created
-    between offer and yes could hijack the fold onto the wrong time)."""
+    Books against the EVENT THAT WAS OFFERED when the thread recorded one
+    (audit 8/25: a showing created between offer and yes could hijack the fold
+    onto the wrong time). The soonest showing is the fallback ONLY for a
+    thread that recorded no event. When the recorded one is gone (it passed,
+    it starts inside two hours, it came off the calendar) nothing else at the
+    house stands in for it: before 2026-12-07 the soonest OTHER showing did,
+    and renters got a confirmation for a time nobody had mentioned to them
+    (Tom: booked 10:00, drafted 11:00; Ashley: said Tuesday 12:00, drafted
+    Thursday 10:30)."""
     if _newer_renter_message_exists(thread_id, message_id):
         needs_human(thread_id, first_name, address,
                     "renter sent another message while their yes was being "
                     "processed - book by hand", urgent=True)
         return "no-send:superseded-by-newer-message"
     existing = None
+    looked = False
+    want = (doc or {}).get("offered_event_id") or ""
     try:
-        shows = cal.find_existing_showings(address)
-        want = (doc or {}).get("offered_event_id") or ""
+        # limit=10: the default of 2 hid the offered showing behind two
+        # earlier ones at a busy house, and the yes fell through to the first.
+        shows = cal.find_existing_showings(address, limit=10)
         if want:
             existing = next(
                 (s for s in shows if s["event"].get("id") == want), None)
-        if existing is None:
+            if existing is None:
+                # Same showing under a new id (deleted and made again).
+                offered = _offered_start(doc)
+                existing = next(
+                    (s for s in shows if s["start_az"] == offered), None)
+        else:
             existing = shows[0] if shows else None
+        looked = True
     except Exception as e:  # noqa: BLE001
         log.error("accept_offer lookup failed: %s", e)
+    if not existing and want and looked:
+        needs_human(thread_id, first_name, address,
+                    "said yes to a showing I can no longer add them to (it "
+                    "passed, starts within two hours, or is off the calendar) "
+                    "- book by hand", urgent=True)
+        return "no-send:offered-showing-gone"
     if not existing:
         # The renter accepted SOMETHING we can't see - usually a time Alex
         # negotiated by hand with no calendar event yet (Natalie + Yesenia,
@@ -1529,7 +1659,8 @@ def book_proposed_time(thread_id, doc, first_name, address, relay, cls,
                     continue
                 return _book_valid_slot(thread_id, doc, first_name, address,
                                         relay, start_az, v, events,
-                                        message_id, stage, lead)
+                                        message_id, stage, lead,
+                                        renter_facts=rf)
 
     # Nothing they asked for can be booked. The days they named, in order.
     days = []
@@ -1625,9 +1756,13 @@ def book_proposed_time(thread_id, doc, first_name, address, relay, cls,
 
 
 def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
-                     events, message_id, stage, lead="") -> str:
+                     events, message_id, stage, lead="",
+                     renter_facts=None) -> str:
     """A validated slot: snap to a showing minutes away, or create the event
-    and confirm (event FIRST, then the email, then labels, then the FYI)."""
+    and confirm (event FIRST, then the email, then labels, then the FYI).
+    renter_facts (_renter_facts) keeps the snap off a showing the renter
+    already turned down or cannot make."""
+    rf = renter_facts or {}
     if _newer_renter_message_exists(thread_id, message_id):
         needs_human(thread_id, first_name, address,
                     "renter sent another message while this one was "
@@ -1647,9 +1782,20 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
         near = None
         for hit in cal.find_existing_showings(address, events=events,
                                               limit=4):
-            if abs((hit["start_az"] - start_az).total_seconds()) <= 3600:
-                near = hit
-                break
+            gap_s = abs((hit["start_az"] - start_az).total_seconds())
+            if gap_s > 3600:
+                continue
+            # Never push a showing the renter already turned down or said
+            # they cannot make; their own time books instead (Ashley
+            # 2026-12-05: offered Monday 10:00, answered "12 or later, maybe
+            # 11:30 or even 11", and the reply drafted pushed 10:00 again).
+            # A showing at their own time (within five minutes) is theirs.
+            if gap_s > 300 and not cal.slot_acceptable_to_renter(
+                    hit["start_az"], rf.get("declined_iso"),
+                    rf.get("earliest_daily"), rf.get("latest_daily")):
+                continue
+            near = hit
+            break
         if near:
             ev_id = near["event"].get("id", "")
             diff_s = abs((near["start_az"] - start_az).total_seconds())
