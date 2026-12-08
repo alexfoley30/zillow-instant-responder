@@ -365,6 +365,18 @@ def approved_answer(first_name, body):
     )
 
 
+def voucher_hold(first_name):
+    """Housing voucher / Section 8 question: Alex's exact holding line in the
+    usual greeting and signature, and nothing else (Alex 2026-12-06, "No
+    matter what"; broker-approved). The wording lives in facts.py; never add a
+    tour pitch, a yes, a no, or a word about income or the law here."""
+    return (
+        f"Hi {first_name},\n\n"
+        f"{facts.VOUCHER_HOLD_LINE}\n\n"
+        f"{SIGNATURE}"
+    )
+
+
 def fact_answer(first_name, answer_line):
     """Answer drawn from the property fact sheet (one to two short sentences,
     already composed by the caller from sheet facts)."""

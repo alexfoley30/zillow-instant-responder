@@ -175,6 +175,11 @@ def _nudge_and_close():
                 continue
             if msgs and gm.is_from_relay(msgs[-1]):
                 continue  # renter spoke last: reprocess will handle it, not a nudge
+            if responder.voucher_answer_owed(doc, msgs):
+                # We told them "I'll have to get back to you" on a voucher
+                # question and Alex has not yet: no "just checking back in"
+                # until he does (2026-12-07).
+                continue
             relay = gm.relay_from_thread(msgs) or doc.get("relay_email", "")
             if not relay:
                 continue
