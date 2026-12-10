@@ -43,7 +43,6 @@ RELAY = "relay@convo.zillow.com"
 MON_10 = datetime(2026, 12, 7, 10, 0, tzinfo=AZ)
 MON_11 = datetime(2026, 12, 7, 11, 0, tzinfo=AZ)
 TUE_12 = datetime(2026, 12, 8, 12, 0, tzinfo=AZ)
-TUE_1230 = datetime(2026, 12, 8, 12, 30, tzinfo=AZ)
 THU_1030 = datetime(2026, 12, 10, 10, 30, tzinfo=AZ)
 
 
