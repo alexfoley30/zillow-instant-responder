@@ -14,12 +14,22 @@ New Zillow email lands in alex@azfoleyhomes.com
 Renter has a reply in a few seconds, 24/7, independent of Alex's Mac.
 ```
 
-No AI in the hot path = no token cost, no Anthropic key, dirt cheap to run.
-`responder.py` is pure Python standard library — no pip install, no build step.
+The first availability-ask is composed from a fixed template, but it is not an
+AI-free service: every renter-facing send goes through `review_gate()` in
+`responder.py`, which calls Anthropic via `llm.py` (only `approved_answer` and
+`first_reply_fallback` skip it). So the service needs `ANTHROPIC_API_KEY` and the
+pinned dependencies in `requirements.txt` (`pip install -r requirements.txt`) —
+the review fails open, so a missing key degrades to the deterministic guards
+rather than stopping replies.
 
 ## What's already done (by Claude)
 
-- `responder.py` — the full webhook receiver + reply logic (idempotent, secret-verified)
+- `responder.py` — the webhook receiver + reply logic (idempotent, secret-verified),
+  with `calendar_logic.py`, `cron.py`, `facts.py`, `gmail_client.py`, `ledger.py`,
+  `llm.py`, `rules.py`, `templates.py` and `website_lead.py` alongside it
+- `requirements.txt` — the pinned dependencies (the pins are load-bearing; read the
+  comments in the file before changing one)
+- `tests/` — the regression suite (`python -m pytest -q`)
 - `render.yaml` — one-file deploy config for Render
 - This runbook
 
@@ -64,7 +74,7 @@ The old key (`ck_7SYX8U2k...`) was pasted into a chat transcript, so treat it as
 
 ### Step 4 — Test
 
-Hit the URL in a browser — you should see `zillow-instant-responder ok` (health check).
+Hit the URL in a browser — you should see `zillow-pipeline ok (dry_run=...)` (health check).
 Then send a test Zillow-style inquiry (or wait for a real one) and confirm a reply goes
 out in seconds and the thread gets the `zillow/awaiting-renter` label.
 
@@ -73,7 +83,7 @@ out in seconds and the thread gets the `zillow/awaiting-renter` label.
 - The exact Composio v3 execute endpoint path and trigger payload shape can drift with
   their API version. `responder.py` is defensive about payload shape, but if the first
   real trigger logs a parse miss, send Claude the logged payload and it'll adjust
-  `extract_event()` in one edit.
+  `extract_event()` (now in `gmail_client.py`, not `responder.py`) in one edit.
 - Once this is live and confirmed, the 5-minute sweep can be slowed to ~10-15 min (it's
   now just a backstop for booking replies), cutting cost further. Tell Claude when ready.
 - If you ever want to avoid the monthly host cost, the alternative is running this on an
