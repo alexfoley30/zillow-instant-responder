@@ -83,25 +83,38 @@ Return:
 If the newest message mixes intents (question + time), pick the intent that drives scheduling and still fill question_text."""
 
 
-def _api_call(renter_text: str, transcript: str, now_phx: datetime) -> dict | None:
+def _haiku_json(prompt: str, schema: dict, max_tokens: int) -> dict | None:
+    """The ONE Haiku call. Returns the parsed JSON answer, or None when no
+    ANTHROPIC_API_KEY is configured; RAISES on any API or parse failure so
+    each caller keeps its own fallback (regex classify / fail-open review).
+
+    Extracted 2026-12-12: classify and the review gate each carried their own
+    copy of this wrapper, and the copies had drifted - same client settings
+    and same json_schema plumbing written twice, with the no-key case meaning
+    None in one and a send verdict in the other.
+    """
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         return None
+    import anthropic
+    client = anthropic.Anthropic(api_key=api_key, timeout=10.0, max_retries=1)
+    resp = client.messages.create(
+        model=MODEL,
+        max_tokens=max_tokens,
+        output_config={"format": {"type": "json_schema", "schema": schema}},
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text = next((b.text for b in resp.content if b.type == "text"), "")
+    return json.loads(text)
+
+
+def _api_call(renter_text: str, transcript: str, now_phx: datetime) -> dict | None:
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=api_key, timeout=10.0, max_retries=1)
-        resp = client.messages.create(
-            model=MODEL,
-            max_tokens=1536,
-            output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-            messages=[{"role": "user", "content": PROMPT.format(
-                now=now_phx.strftime("%A, %B %d, %Y at %I:%M %p"),
-                transcript=(transcript or "(no earlier messages)")[:9000],
-                renter_text=(renter_text or "")[:3000],
-            )}],
-        )
-        text = next((b.text for b in resp.content if b.type == "text"), "")
-        return json.loads(text)
+        return _haiku_json(PROMPT.format(
+            now=now_phx.strftime("%A, %B %d, %Y at %I:%M %p"),
+            transcript=(transcript or "(no earlier messages)")[:9000],
+            renter_text=(renter_text or "")[:3000],
+        ), SCHEMA, 1536)
     except Exception as e:  # noqa: BLE001
         log.error("Haiku classify failed, falling back to regex: %s", e)
         return None
@@ -231,30 +244,19 @@ def review_reply(transcript: str, outgoing_body: str, template: str,
     """Second look before a renter-facing send. FAILS OPEN: any error means
     {"verdict": "send"} - the deterministic guards still stand, and a review
     outage must never stop the pipeline."""
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        return {"verdict": "send", "reason": "review-unavailable"}
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=api_key, timeout=10.0, max_retries=1)
-        resp = client.messages.create(
-            model=MODEL,
-            max_tokens=256,
-            output_config={"format": {"type": "json_schema",
-                                      "schema": REVIEW_SCHEMA}},
-            messages=[{"role": "user", "content": REVIEW_PROMPT.format(
-                now=(now_phx or datetime.utcnow() - timedelta(hours=7)
-                     ).strftime("%A, %B %d, %Y at %I:%M %p"),
-                transcript=(transcript or "(none)")[:9000],
-                template=template or "unknown",
-                outgoing=(outgoing_body or "")[:4000],
-            )}],
-        )
-        text = next((b.text for b in resp.content if b.type == "text"), "")
-        out = json.loads(text)
-        if out.get("verdict") not in ("send", "block"):
-            return {"verdict": "send", "reason": "review-malformed"}
-        return out
+        out = _haiku_json(REVIEW_PROMPT.format(
+            now=(now_phx or datetime.utcnow() - timedelta(hours=7)
+                 ).strftime("%A, %B %d, %Y at %I:%M %p"),
+            transcript=(transcript or "(none)")[:9000],
+            template=template or "unknown",
+            outgoing=(outgoing_body or "")[:4000],
+        ), REVIEW_SCHEMA, 256)
     except Exception as e:  # noqa: BLE001
         log.error("review_reply failed (failing open): %s", e)
         return {"verdict": "send", "reason": "review-error"}
+    if out is None:
+        return {"verdict": "send", "reason": "review-unavailable"}
+    if out.get("verdict") not in ("send", "block"):
+        return {"verdict": "send", "reason": "review-malformed"}
+    return out
