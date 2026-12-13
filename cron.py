@@ -274,11 +274,11 @@ def _showing_reminders():
             log.warning("BOOKED thread %s has no showing time (event %s) - "
                         "no reminder possible", thread_id, event_id)
             continue
-        try:
-            start_az = datetime.fromisoformat(raw_start).astimezone(rules.AZ_TZ)
-        except Exception as e:  # noqa: BLE001
-            log.error("bad booked_start_iso on %s (%r): %s", thread_id, raw_start, e)
+        parsed = rules.parse_iso(raw_start, default_tz=rules.AZ_TZ)
+        if parsed is None:
+            log.error("bad booked_start_iso on %s (%r)", thread_id, raw_start)
             continue
+        start_az = parsed.astimezone(rules.AZ_TZ)
 
         which = reminder_due(start_az, now_az,
                              _as_az(doc.get("last_action_at")))
