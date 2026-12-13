@@ -44,24 +44,18 @@ def _ev_text(ev: dict) -> str:
                      str(ev.get("description", ""))]).lower()
 
 
+def _ev_dt(ev: dict, edge: str) -> datetime | None:
+    """A timed event's start/end edge. None for an all-day event (no dateTime
+    on that edge) - an all-day event is never a showing."""
+    return rules.parse_iso((ev.get(edge) or {}).get("dateTime"))
+
+
 def _ev_start(ev: dict) -> datetime | None:
-    raw = (ev.get("start") or {}).get("dateTime")
-    if not raw:
-        return None  # all-day events aren't showings
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+    return _ev_dt(ev, "start")
 
 
 def _ev_end(ev: dict) -> datetime | None:
-    raw = (ev.get("end") or {}).get("dateTime")
-    if not raw:
-        return None
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+    return _ev_dt(ev, "end")
 
 
 def _declined_by_me(ev: dict) -> bool:
@@ -151,14 +145,9 @@ def slot_acceptable_to_renter(start_az: datetime, declined_iso: list = None,
     if latest_daily and hm > latest_daily:
         return False
     for iso in declined_iso or []:
-        try:
-            d = datetime.fromisoformat(iso)
-            if d.tzinfo is None:
-                d = d.replace(tzinfo=AZ_TZ)
-            if abs((d - start_az).total_seconds()) <= 900:
-                return False
-        except (ValueError, TypeError):
-            continue
+        d = rules.parse_iso(iso, default_tz=AZ_TZ)
+        if d is not None and abs((d - start_az).total_seconds()) <= 900:
+            return False
     return True
 
 
@@ -401,12 +390,11 @@ def _full_update_fields(ev: dict, description: str) -> dict:
     start_raw = str((ev.get("start") or {}).get("dateTime") or "")
     end_raw = str((ev.get("end") or {}).get("dateTime") or "")
     duration = rules.SHOWING_MINUTES
-    try:
-        s = datetime.fromisoformat(start_raw)
-        e = datetime.fromisoformat(end_raw)
+    s, e = rules.parse_iso(start_raw), rules.parse_iso(end_raw)
+    # Both edges must agree on awareness or the subtraction raises; a mixed
+    # pair means a malformed event, so keep the 30-minute default.
+    if s is not None and e is not None and (s.tzinfo is None) == (e.tzinfo is None):
         duration = max(5, int((e - s).total_seconds() // 60))
-    except (ValueError, TypeError):
-        pass
     fields = {
         "calendar_id": "primary",
         "event_id": ev.get("id", ""),

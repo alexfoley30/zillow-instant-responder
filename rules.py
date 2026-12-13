@@ -43,6 +43,31 @@ _AWAY_RE = re.compile(
     r"lodge|resort)", re.IGNORECASE)
 
 
+def parse_iso(value, default_tz=None):
+    """Parse a stored ISO-8601 timestamp (a trailing 'Z' is allowed), or None.
+
+    THE one place this pipeline turns a string back into a datetime. Every
+    timestamp we store is written with .isoformat(), but a legacy, hand-edited
+    or half-written doc field can be anything at all, so callers must treat
+    None as "unknown" and fail safe - the handler that cannot read a time must
+    never book on a guess.
+
+    default_tz stamps a naive value instead of leaving it naive. Pass it
+    wherever the result is compared against a tz-aware "now": a naive value
+    used to raise TypeError into the caller's except and read as "no time on
+    record at all", which silently widened to "there is no standing offer".
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None and default_tz is not None:
+        dt = dt.replace(tzinfo=default_tz)
+    return dt
+
+
 def number_and_core(address: str):
     """'3309 E San Remo Ave' -> ('3309', 'san remo'); (None, None) if unparseable."""
     tokens = re.findall(r"[a-z0-9']+", (address or "").lower())

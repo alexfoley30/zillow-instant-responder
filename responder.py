@@ -118,12 +118,9 @@ def _offer_is_live(doc, now_az) -> bool:
     doc = doc or {}
     if doc.get("state") == ledger.OFFERED:
         return True
-    try:
-        off = doc.get("offered_start_iso")
-        if off and datetime.fromisoformat(off) > now_az:
-            return True
-    except (ValueError, TypeError):
-        pass
+    off = rules.parse_iso(doc.get("offered_start_iso"), default_tz=AZ_TZ)
+    if off is not None and off > now_az:
+        return True
     return doc.get("last_reply_template") in OFFER_TEMPLATES
 
 SUBJECT_RE = re.compile(
@@ -943,9 +940,8 @@ def _confirms_booking(doc, cls, renter_text, now_az, msgs, message_id,
     doc = doc or {}
     if doc.get("state") != ledger.BOOKED:
         return False
-    try:
-        booked = datetime.fromisoformat(doc.get("booked_start_iso") or "")
-    except (ValueError, TypeError):
+    booked = rules.parse_iso(doc.get("booked_start_iso"), default_tz=AZ_TZ)
+    if booked is None:
         return False
     if booked < now_az - timedelta(hours=1):
         return False             # an old showing: not what they're saying yes to
@@ -1077,11 +1073,8 @@ def _future_proposals(doc, now_az) -> list:
     """The times we proposed to this renter that have not passed."""
     out = []
     for iso in (doc or {}).get("proposed_slots_iso") or []:
-        try:
-            dt = datetime.fromisoformat(iso)
-        except (ValueError, TypeError):
-            continue
-        if dt > now_az:
+        dt = rules.parse_iso(iso, default_tz=AZ_TZ)
+        if dt is not None and dt > now_az:
             out.append(dt)
     return out
 
@@ -1092,10 +1085,7 @@ def _offered_start(doc):
     doc = doc or {}
     if not doc.get("offered_event_id"):
         return None
-    try:
-        return datetime.fromisoformat(doc.get("offered_start_iso") or "")
-    except (ValueError, TypeError):
-        return None
+    return rules.parse_iso(doc.get("offered_start_iso"), default_tz=AZ_TZ)
 
 
 def _book_named_time(thread_id, doc, first_name, address, relay, cls, named,
@@ -1245,11 +1235,8 @@ def _we_offered(doc, start_az) -> bool:
     (a proposed slot or the standing offer)."""
     doc = doc or {}
     for iso in list(doc.get("proposed_slots_iso") or []) + [doc.get("offered_start_iso")]:
-        try:
-            if iso and datetime.fromisoformat(iso) == start_az:
-                return True
-        except (ValueError, TypeError):
-            continue
+        if rules.parse_iso(iso, default_tz=AZ_TZ) == start_az:
+            return True
     return False
 
 
@@ -1409,14 +1396,7 @@ def _pick_proposed_slot(doc, cls, renter_text, now_az):
     the wrong time and she heard nothing. Match the time she named (the
     extractor's candidates, then her own digits); only a bare yes takes the
     first future proposal."""
-    future = []
-    for iso in (doc or {}).get("proposed_slots_iso") or []:
-        try:
-            c_dt = datetime.fromisoformat(iso)
-        except (ValueError, TypeError):
-            continue
-        if c_dt > now_az:
-            future.append(c_dt)
+    future = _future_proposals(doc, now_az)
     if not future:
         return None
     for c in (cls or {}).get("time_candidates") or []:
