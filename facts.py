@@ -1,9 +1,11 @@
 """Question routing: deterministic standing-rule router FIRST, fact sheets second.
 
-v1 policy (approved plan): standing rules answer the bulk of real traffic with
-canned templates; genuine property-specific questions go to NEEDS_HUMAN with
-the "checking with the owner" reply + a needs-you Poke. LLM-composed fact
-answers are a v1.1 upgrade, only if NEEDS_HUMAN volume annoys Alex.
+Policy: standing rules answer the bulk of real traffic with canned templates;
+a genuine property-specific question sends NOTHING and goes to NEEDS_HUMAN with
+a needs-you ping, so Alex's one real answer is the whole thread (Alex 8/5:
+"follow-up slop" - the old "checking with the owner" ack cost every unknown
+question two emails). LLM-composed fact answers remain a possible upgrade,
+only if NEEDS_HUMAN volume annoys Alex.
 """
 
 import re
