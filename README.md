@@ -14,13 +14,26 @@ New Zillow email lands in alex@azfoleyhomes.com
 Renter has a reply in a few seconds, 24/7, independent of Alex's Mac.
 ```
 
-No AI in the hot path = no token cost, no Anthropic key, dirt cheap to run.
-`responder.py` is pure Python standard library — no pip install, no build step.
+The first availability-ask is pure code, but the per-message route does call a model:
+`llm.classify_reply()` has Haiku extract, and code decides. So `ANTHROPIC_API_KEY` is
+required and there is a small token cost. Deploying installs dependencies —
+`render.yaml` runs `pip install -r requirements.txt` — and the pins in that file are
+load-bearing; read the comments above each one before changing it.
 
 ## What's already done (by Claude)
 
-- `responder.py` — the full webhook receiver + reply logic (idempotent, secret-verified)
+- `responder.py` — webhook receiver, routing, and the single-writer send path
+  (idempotent, secret-verified)
+- `gmail_client.py` — Composio Gmail calls, plus `extract_event()` payload parsing
+- `ledger.py` — Firestore `zillow_threads` docs, create-once send locks, agent roster
+- `calendar_logic.py` — Google Calendar reads/writes for showings
+- `llm.py` / `rules.py` / `templates.py` / `facts.py` — classify, scheduling rules,
+  reply copy, property fact sheet
+- `cron.py` — the sweep/backstop pass
+- `website_lead.py` — Netlify form intake
 - `render.yaml` — one-file deploy config for Render
+- `scripts/` — `application.py` (attribution CLI), `sync_facts.py`, `shadow_dump.py`
+- `tests/` — run with `python -m pytest -q`
 - This runbook
 
 ## What only YOU can do (firm reasons)
@@ -59,21 +72,41 @@ The old key (`ck_7SYX8U2k...`) was pasted into a chat transcript, so treat it as
    - `AWAITING_RENTER_LABEL_ID` = `Label_1717014254813700027`  (zillow/awaiting-renter)
    - `HANDLED_LABEL_ID` = `Label_6932202305849666189`  (zillow/handled)
    - `WEBHOOK_SECRET` = make up a long random string; use the same value in Step 2's header
+   - `COMPOSIO_USER_ID` = the Composio user id for that connected account
+   - `GOOGLE_APPLICATION_CREDENTIALS` = `/etc/secrets/firebase-sa.json`
+   - `ANTHROPIC_API_KEY` = your Anthropic key (Haiku classify runs per message)
+   - optional, each has a fallback in code: `NEEDS_REPLY_LABEL_ID`
+     (the `zillow/needs-reply` label), `REPROCESS_SECRET` (defaults to
+     `WEBHOOK_SECRET`), `POKE_ENDPOINT`, `DRY_RUN` (`"true"`/`"false"`), `PORT`
+
+   The authoritative list is the `Env (Render dashboard)` block at the top of
+   `responder.py` — check it against this one after any deploy-time change.
 5. Deploy. Copy the live URL (e.g. `https://zillow-instant-responder.onrender.com`) and
    paste it into the Composio trigger from Step 2.
 
 ### Step 4 — Test
 
-Hit the URL in a browser — you should see `zillow-instant-responder ok` (health check).
+Hit the URL in a browser — you should see `zillow-pipeline ok (dry_run=false)` (health
+check; the flag echoes `DRY_RUN`).
 Then send a test Zillow-style inquiry (or wait for a real one) and confirm a reply goes
 out in seconds and the thread gets the `zillow/awaiting-renter` label.
+
+## Routes
+
+| Route | Auth | What it does |
+| --- | --- | --- |
+| `GET /` | none | Health check — `zillow-pipeline ok (dry_run=…)` |
+| `POST /` | `X-Webhook-Secret: <WEBHOOK_SECRET>` | The Composio Gmail trigger (Step 2) |
+| `POST /reprocess` | `X-Webhook-Secret: <REPROCESS_SECRET>` | The sweep's drift nudge; the sweep never sends |
+| `POST /send-approved` | `X-Webhook-Secret: <REPROCESS_SECRET>` | Relays Alex's answer to a needs-you ping; the service stays the only writer |
+| `POST /hooks/website-lead/<token>` | token in the path | Netlify form intake (see `website_lead.py`) |
 
 ## Notes / honesty
 
 - The exact Composio v3 execute endpoint path and trigger payload shape can drift with
-  their API version. `responder.py` is defensive about payload shape, but if the first
+  their API version. `gmail_client.py` is defensive about payload shape, but if the first
   real trigger logs a parse miss, send Claude the logged payload and it'll adjust
-  `extract_event()` in one edit.
+  `extract_event()` in `gmail_client.py` in one edit.
 - Once this is live and confirmed, the 5-minute sweep can be slowed to ~10-15 min (it's
   now just a backstop for booking replies), cutting cost further. Tell Claude when ready.
 - If you ever want to avoid the monthly host cost, the alternative is running this on an
