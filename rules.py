@@ -91,6 +91,31 @@ def is_blocked_address(address: str, blocked_list: list) -> bool:
     return False
 
 
+# ---------------------------------------------------------------- formatting
+# One home for the time formats. These strftime patterns were previously
+# written inline at eight call sites across four modules, so a tweak to how a
+# time reads to a renter had to be found and repeated by hand.
+
+def fmt_clock(t) -> str:
+    """'6:30 PM'. Accepts a time or a datetime."""
+    return t.strftime("%-I:%M %p")
+
+
+def fmt_day(d) -> str:
+    """'Wednesday, July 8'. Accepts a date or a datetime."""
+    return d.strftime("%A, %B %-d")
+
+
+def fmt_stamp(dt) -> str:
+    """'Wed 7/8 6:30 PM' - the compact stamp used in Alex-facing pings."""
+    return dt.strftime("%a %-m/%-d %-I:%M %p")
+
+
+def fmt_prompt_now(dt) -> str:
+    """'Wednesday, July 08, 2026 at 06:30 PM' - the `now` line in LLM prompts."""
+    return dt.strftime("%A, %B %d, %Y at %I:%M %p")
+
+
 # ---------------------------------------------------------------- windows
 
 def in_window(start_az: datetime) -> bool:
