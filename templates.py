@@ -27,6 +27,13 @@ QUESTION_ACK = (
 )
 
 
+def _wrap(first_name, *parts):
+    """Greeting header + body + signature footer - the envelope every renter
+    email shares. Templates pass only their own middle copy; the greeting and
+    the signature live here once so a change to either lands everywhere."""
+    return f"Hi {first_name},\n\n" + "".join(parts) + SIGNATURE
+
+
 def _lead_block(ack, answer):
     """One optional lead-in: a direct standing-rule answer beats the generic
     ack; never both, never a separate second email."""
@@ -42,13 +49,12 @@ def first_reply_fallback(first_name, address):
     """The first reply when the real one could not go out (review block,
     calendar down, nothing bookable). Fixed text, no scheduling claims, so it
     can't contradict the renter; Alex was pinged and follows up with times."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"Thanks for reaching out about {address}! Here's the application "
         f"whenever you're ready: {APP_LINK}\n\n"
         "I'm checking the calendar for you now and will follow up with tour "
         "times shortly.\n\n"
-        f"{SIGNATURE}"
     )
 
 
@@ -72,24 +78,23 @@ def availability_ask(first_name, address, ack=False, answer=None, day=None):
         ask = (f"Thanks for reaching out about {address}! I'd love to get you in to see it.\n\n"
                "When are you hoping to move, and what day and time works to come take a look? "
                "Here's when I have open this week (Phoenix time):\n\n")
-    return (
-        f"Hi {first_name},\n\n"
-        + _lead_block(ack, answer)
+    return _wrap(
+        first_name,
+        _lead_block(ack, answer)
         + ask +
         f"{WINDOWS_BLOCK}\n"
         "Pick a time that works and I'll lock it in for you. Same-day tours are "
         "usually doable too if you give me a couple hours' notice."
         + _app_tail(answer) + "\n\n"
         "Looking forward to meeting you!\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def offer_existing(first_name, address, when_human, ack=False, answer=None):
     """Template OE - consolidate-first: the house already has a showing."""
-    return (
-        f"Hi {first_name},\n\n"
-        + _lead_block(ack, answer)
+    return _wrap(
+        first_name,
+        _lead_block(ack, answer)
         + f"Thanks for reaching out about {address}! Great timing, we actually have "
         f"a showing already lined up there on {when_human} (Arizona time). "
         "Any chance you could make that one? I can add you right in.\n\n"
@@ -99,8 +104,12 @@ def offer_existing(first_name, address, when_human, ack=False, answer=None):
         f"{WINDOWS_BLOCK}\n"
         + (_app_tail(answer).strip() + "\n\n" if _app_tail(answer) else "")
         + "Looking forward to meeting you!\n\n"
-        f"{SIGNATURE}"
     )
+
+
+def _meet_line(agent_name):
+    return "I'll meet you there" if agent_name == "Alex Foley" \
+        else f"{agent_name} will meet you there"
 
 
 def _gate_line(gate_code):
@@ -114,19 +123,16 @@ def booking_confirmation(first_name, address, when_human, agent_name, gate_code=
     TRIPWIRE: responder's legacy-thread reconstruction greps "You're all set"
     from sent mail - if that phrase changes here, update route_message's
     reconstruction block too."""
-    meet = "I'll meet you there" if agent_name == "Alex Foley" \
-        else f"{agent_name} will meet you there"
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"You're all set! I've got you booked for {address} at:\n\n"
         f"   {when_human} (Arizona time)\n"
         f"{_gate_line(gate_code)}\n"
-        f"{meet}, so come on by at that time. If something comes up or you need a "
+        f"{_meet_line(agent_name)}, so come on by at that time. If something comes up or you need a "
         "different time, just let me know and I'll get you rescheduled.\n\n"
         "You can also start an application here whenever you're ready: "
         f"{APP_LINK}\n\n"
         "See you then!\n\n"
-        f"{SIGNATURE}"
     )
 
 
@@ -135,15 +141,14 @@ def snap_offer(first_name, address, when_human, their_when_human):
     renter proposed a valid time within an hour of an existing showing at the
     same house. One convenience-framed offer of the existing slot, their own
     time explicitly kept on the table so declining costs nothing."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"{their_when_human} can work! One easier option first: we already have a "
         f"showing lined up at {address} at {when_human}, just a few minutes "
         "different. Want to hop on that one instead? You'd get the full "
         "walkthrough either way.\n\n"
         f"If {their_when_human} fits your day better, no problem at all, just say "
         "so and I'll lock yours in.\n\n"
-        f"{SIGNATURE}"
     )
 
 
@@ -155,12 +160,11 @@ def counter_proposal(first_name, slots_human, reason=None):
     why = (f"{reason} Here's what I can do instead:" if reason else
            "That time doesn't quite work on my end, but here are a couple "
            "that do:")
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"Thanks for sending that over! {why}\n\n"
         f"{lines}\n\n"
         "Let me know which one works and I'll lock it in.\n\n"
-        f"{SIGNATURE}"
     )
 
 
@@ -172,14 +176,13 @@ def counter_existing(first_name, address, their_when_human, when_human,
     why = (f"{reason} We" if reason else
            f"The time you asked for ({their_when_human}) won't work on my end, "
            "but we")
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"Thanks for getting back to me! {why} already have a showing "
         f"lined up at {address} {when_human} (Arizona time). Can you make that "
         "one? Just say the word and I'll add you in.\n\n"
         "If that doesn't fit, send me another day and an exact time and I'll get "
         "you set up.\n\n"
-        f"{SIGNATURE}"
     )
 
 
@@ -189,14 +192,13 @@ def offer_existing_reply(first_name, when_human):
     upcoming showing(s) - push the exact time(s) instead of generic windows.
     `when_human` is pre-joined by the caller ("today, Friday, at 11:00 AM
     or at 1:00 PM")."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"Good timing! We actually have a showing already set up {when_human} "
         "(Arizona time). Can you make that work? Just say the word and I'll "
         "add you right in.\n\n"
         "If not, no problem at all - send me a day and an exact time that "
         "works and I'll get you set up.\n\n"
-        f"{SIGNATURE}"
     )
 
 
@@ -217,37 +219,34 @@ def propose_times(first_name, slots_human, today_closed=False, reason=None):
     else:
         opener = "Let's make this easy - here's what I can do:"
     neither = "neither works" if len(slots_human) > 1 else "that doesn't work"
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"{opener}\n\n"
         f"{lines}\n\n"
         f"Say the word and I'll lock it in for you. If {neither}, send me "
         "a day and time and I'll make it happen.\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def windows_ask(first_name):
     """Vague time ('sometime this weekend') - ask for an exact time."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         "Happy to get that set up! What exact day and time works best for you? "
         "Here's what I have open (Phoenix time):\n\n"
         f"{WINDOWS_BLOCK}\n"
         "Give me a specific time and I'll lock it in.\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def leased_reply(first_name, address):
     # TRIPWIRE: reconstruction greps "has been rented"/"no longer available"
     # from sent mail - changing this copy requires updating route_message.
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"Thanks for reaching out about {address}! I'm sorry to say that home has "
         "been rented and is no longer available.\n\n"
         "Best of luck with your search!\n\n"
-        f"{SIGNATURE}"
     )
 
 
@@ -279,105 +278,91 @@ def reschedule_after_cancel(first_name, reason_given=False, next_when=None):
         rebook = ("If you'd still like to see the home, send me a day and "
                   "time that works and I'll get you rebooked. Here's what I "
                   "have open (Arizona time):\n\n")
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"{opener}\n\n"
         f"{why}{rebook}"
         f"{WINDOWS_BLOCK}\n"
-        f"{SIGNATURE}"
     )
 
 
 def stale_nudge(first_name, address):
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"Just checking back in about {address}. Still happy to get you in for a "
         "tour, and same-day usually works too. What day and time is good for you?\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def apply_first(first_name):
     """Negotiation reply - ONE ACK EVER, never 'pass it to the owner'."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         "Totally understand wanting the best number! The owner only considers "
         "offers from screened applicants, so the first step is getting an "
         f"application in: {APP_LINK}\n\n"
         "Once you're approved, your offer goes to the owner formally. In the "
         "meantime I'd love to get you in to see the place. What day and time works?\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def as_is_reply(first_name):
     """Modification requests (turf, paint, appliance swaps): home offered as-is."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         "Good question! The home is offered just as you see it, so we aren't "
         "able to make changes or additions. If it works for you as-is, I'd love "
         "to get you in for a look. What day and time is good?\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def floor_plan_reply(first_name):
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         "We don't have floor plans or room measurements available for this one, "
         "so the best way to get a feel for the space is to come see it in person. "
         "What day and time works for you?\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def fair_housing_steer(first_name):
     """Neighbors/area/schools questions: steer to visiting + public resources."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         "That's the kind of thing that's best to get a feel for yourself. I'd "
         "recommend visiting the neighborhood at a few different times of day and "
         "checking public resources online. Happy to get you in to see the home "
         "itself, though. What day and time works?\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def checking_with_owner(first_name):
     """Property question we can't answer from the fact sheet."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         "Great question! Let me check on that and get right back to you. In the "
         "meantime, want to lock in a time to see the place? Here's what's open "
         "(Phoenix time):\n\n"
         f"{WINDOWS_BLOCK}\n"
-        f"{SIGNATURE}"
     )
 
 
 def approved_answer(first_name, body):
     """Alex's own words, approved via Poke - wrapped in greeting + signature
     only. No bot framing, no bolted-on tour pitch."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"{body.strip()}\n\n"
-        f"{SIGNATURE}"
     )
 
 
 def fact_answer(first_name, answer_line):
     """Answer drawn from the property fact sheet (one to two short sentences,
     already composed by the caller from sheet facts)."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         f"{answer_line}\n\n"
-        f"{SIGNATURE}"
     )
-
-
-def _meet_line(agent_name):
-    return "I'll meet you there" if agent_name == "Alex Foley" \
-        else f"{agent_name} will meet you there"
 
 
 def showing_reminder_soon(first_name, address, when_human, agent_name, gate_code=None):
@@ -385,8 +370,8 @@ def showing_reminder_soon(first_name, address, when_human, agent_name, gate_code
     announces: the point is to catch the renter who has quietly moved on before
     an agent drives across the valley. Worded apart from booking_confirmation so
     the pre-send review gate does not read it as a verbatim repeat."""
-    return (
-        f"Hi {first_name},\n\n"
+    return _wrap(
+        first_name,
         "Your tour is coming up today:\n\n"
         f"   {when_human} (Arizona time)\n"
         f"   {address}\n"
@@ -394,5 +379,4 @@ def showing_reminder_soon(first_name, address, when_human, agent_name, gate_code
         f"{_meet_line(agent_name)}. Are you still able to make it? Just a yes "
         "or no so nobody ends up waiting around. If something came up, no "
         "problem at all, I'll get you on the calendar another time.\n\n"
-        f"{SIGNATURE}"
     )

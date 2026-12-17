@@ -851,7 +851,7 @@ def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
             if len(slots) > 1:
                 second = slots[1]
                 if second["start_az"].date() == slots[0]["start_az"].date():
-                    when_h += f" or at {second['start_az'].strftime('%-I:%M %p')}"
+                    when_h += f" or at {rules.fmt_clock(second['start_az'])}"
                 else:
                     when_h += f" or {second['when_human']}"
             result = send_stage(thread_id, f"reply__{message_id}", relay,
@@ -969,7 +969,7 @@ def _confirms_booking(doc, cls, renter_text, now_az, msgs, message_id,
             return False
     if named:
         return True
-    return not need_time and booked.strftime("%-I:%M %p") in (answered or "")
+    return not need_time and rules.fmt_clock(booked) in (answered or "")
 
 
 def _quiet_confirmation(thread_id) -> str:
@@ -1263,10 +1263,6 @@ def _hhmm(value):
     return value if isinstance(value, str) and _HHMM_RE.match(value) else None
 
 
-def _clock(t) -> str:
-    return t.strftime("%-I:%M %p")
-
-
 def _cand_date(cand: dict):
     try:
         return date.fromisoformat((cand or {}).get("date") or "")
@@ -1318,8 +1314,8 @@ def _asked_when(item: dict) -> str:
     """How the renter's own ask reads back to them."""
     if item["kind"] == "exact":
         return cal.fmt_showing_time(item["slots"][0])
-    day = item["date"].strftime("%A, %B %-d")
-    fmt = lambda s: _clock(datetime.strptime(s, "%H:%M"))  # noqa: E731
+    day = rules.fmt_day(item["date"])
+    fmt = lambda s: rules.fmt_clock(datetime.strptime(s, "%H:%M"))  # noqa: E731
     if item["after"] and item["before"]:
         return f"{day} between {fmt(item['after'])} and {fmt(item['before'])}"
     if item["after"]:
@@ -1329,7 +1325,7 @@ def _asked_when(item: dict) -> str:
 
 def _hours_line(d) -> str:
     lo, hi = rules.SHOWING_WINDOWS[d.weekday()]
-    return f"{d.strftime('%A')}s from {_clock(lo)} to {_clock(hi)}"
+    return f"{d.strftime('%A')}s from {rules.fmt_clock(lo)} to {rules.fmt_clock(hi)}"
 
 
 def _reason_line(items: list, failures: list) -> str | None:
@@ -1356,12 +1352,12 @@ def _reason_line(items: list, failures: list) -> str | None:
         lo, hi = rules.SHOWING_WINDOWS[asked.weekday()]
         day = asked.strftime("%A")
         if asked.time() < lo:
-            return (f"My first tour on {day}s starts at {_clock(lo)} (Arizona "
-                    f"time), so {_clock(asked)} is a little early.")
+            return (f"My first tour on {day}s starts at {rules.fmt_clock(lo)} (Arizona "
+                    f"time), so {rules.fmt_clock(asked)} is a little early.")
         last = (datetime.combine(asked.date(), hi)
                 - timedelta(minutes=rules.SHOWING_MINUTES))
-        return (f"My last tour on {day}s starts at {_clock(last)} (Arizona "
-                f"time), so {_clock(asked)} is past that.")
+        return (f"My last tour on {day}s starts at {rules.fmt_clock(last)} (Arizona "
+                f"time), so {rules.fmt_clock(asked)} is past that.")
     if all(r in ("too-soon", "past") for r in why):
         return ("I need about two hours' notice to get someone out there, so "
                 f"{when} is too soon.")
@@ -1875,7 +1871,7 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
         # Booked on Alex though he has something then: he delegates it
         # (2026-11-27, "assign them all to me and then I'll delegate").
         jace_ping = (f"Booked, you're double-booked: {first_name} at {address.split(',')[0]} "
-                     f"{start_az.strftime('%a %-m/%-d %-I:%M %p')}. Hand it to Jace or Rhett.")
+                     f"{rules.fmt_stamp(start_az)}. Hand it to Jace or Rhett.")
 
     if dry_run():
         ledger.write_shadow(thread_id, f"booked__pending_{message_id}", {
@@ -1936,7 +1932,7 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
     try:
         _booked_fyi(jace_ping or (
             f"Booked: {first_name} - {address.split(',')[0]} - "
-            f"{start_az.strftime('%a %-m/%-d %-I:%M %p')} with "
+            f"{rules.fmt_stamp(start_az)} with "
             f"{agent['name'].split()[0]}. [FYI]"))
     except Exception as e:  # noqa: BLE001
         log.error("booked FYI ping failed: %s", e)

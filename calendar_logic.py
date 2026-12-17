@@ -89,12 +89,12 @@ def _ev_all_day_covers(ev: dict, day) -> bool:
 def fmt_showing_time(start_az: datetime) -> str:
     """'Wednesday, July 8, at 6:30 PM' with today/tomorrow prefix when true."""
     now_az = datetime.now(AZ_TZ)
-    day = start_az.strftime("%A, %B %-d")
+    day = rules.fmt_day(start_az)
     if start_az.date() == now_az.date():
         day = f"today, {day}"
     elif start_az.date() == (now_az + timedelta(days=1)).date():
         day = f"tomorrow, {day}"
-    return f"{day}, at {start_az.strftime('%-I:%M %p')}"
+    return f"{day}, at {rules.fmt_clock(start_az)}"
 
 
 def find_existing_showings(address: str, events: list = None,
