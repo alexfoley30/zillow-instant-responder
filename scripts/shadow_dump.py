@@ -601,7 +601,6 @@ h1{font-size:26px;margin:0 0 4px} h2{font-size:19px;margin:38px 0 12px;
 h3{font-size:15px;margin:22px 0 8px}
 .sub{color:#666;font-size:13px;margin-bottom:24px}
 .verdict{padding:18px 20px;border-radius:10px;margin:18px 0;font-size:17px;font-weight:600}
-.ok{background:#e7f6ec;border:1px solid #34a853;color:#0b6b2f}
 .bad{background:#fdecea;border:1px solid #d93025;color:#a50e0e}
 .verdict .why{font-weight:400;font-size:14px;margin-top:6px}
 table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13px}
