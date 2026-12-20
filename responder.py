@@ -113,17 +113,28 @@ def _newer_renter_message_exists(thread_id: str, message_id: str) -> bool:
     return bool(newest) and newest != message_id
 
 
+def _iso_dt(value):
+    """A datetime from a slot the ledger stored as an ISO string, or None when
+    the field is absent or malformed. Every thread-doc slot field is read
+    through this: offered_start_iso, booked_start_iso and each entry of
+    proposed_slots_iso. Before 2026-12-20 six call sites each carried their
+    own fromisoformat + except (ValueError, TypeError)."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return None
+
+
 def _offer_is_live(doc, now_az) -> bool:
     """A standing offer the renter could be saying yes to."""
     doc = doc or {}
     if doc.get("state") == ledger.OFFERED:
         return True
-    try:
-        off = doc.get("offered_start_iso")
-        if off and datetime.fromisoformat(off) > now_az:
-            return True
-    except (ValueError, TypeError):
-        pass
+    off = _iso_dt(doc.get("offered_start_iso"))
+    if off is not None and off > now_az:
+        return True
     return doc.get("last_reply_template") in OFFER_TEMPLATES
 
 SUBJECT_RE = re.compile(
@@ -218,6 +229,49 @@ def _escalate_review_block(thread_id: str, reason: str, template: str):
                 urgent=True)
 
 
+def _acquire_send(thread_id: str, stage_key: str, meta: dict,
+                  trigger_message_id: str = "") -> str | None:
+    """Win the Firestore send lock for (thread, stage_key), or say why not.
+
+    None means WE OWN IT and the caller proceeds. Anything else is the
+    'skipped:...' string the caller must return untouched - no send, no
+    calendar write. The `recover` branch resolves ambiguity against the only
+    source of truth there is, the thread itself: an Alex message after the
+    trigger means the reply already went out.
+
+    The one lock dance. Before 2026-12-20 it was written four times (here,
+    book_accepted_offer, and both branches of _book_valid_slot) and the
+    copies had drifted apart.
+    """
+    verdict = ledger.reserve_send(thread_id, stage_key, meta)
+    if verdict in ("already-sent", "in-flight"):
+        log.info("send lock skip (%s): %s %s", verdict, thread_id, stage_key)
+        return f"skipped:{verdict}"
+    if verdict == "recover":
+        if gm.alex_replied_after(gm.fetch_thread(thread_id),
+                                 trigger_message_id):
+            ledger.mark_sent(thread_id, stage_key,
+                             recovered="backfilled-from-gmail")
+            return "skipped:recovered-already-sent"
+        if not ledger.takeover_send(thread_id, stage_key):
+            return "skipped:takeover-lost"
+    return None
+
+
+def _review_or_block(thread_id: str, stage_key: str, body: str,
+                     template: str) -> str | None:
+    """The pre-send review gate, run while the send lock is held. None means
+    send it. Otherwise the lock is marked failed and the block is escalated
+    (or held for the one retry, see _with_block_retry), and the caller
+    returns the string."""
+    ok, why = review_gate(thread_id, body, template)
+    if ok:
+        return None
+    ledger.mark_failed(thread_id, stage_key, f"review-blocked: {why}")
+    _escalate_review_block(thread_id, why, template)
+    return "no-send:review-blocked"
+
+
 def send_stage(thread_id: str, stage_key: str, relay: str, body: str,
                labels_add: list, labels_remove: list, meta: dict,
                trigger_message_id: str = "") -> str:
@@ -244,24 +298,14 @@ def send_stage(thread_id: str, stage_key: str, relay: str, body: str,
         log.info("SHADOW %s %s", thread_id, stage_key)
         return "shadowed"
 
-    verdict = ledger.reserve_send(thread_id, stage_key, meta)
-    if verdict in ("already-sent", "in-flight"):
-        log.info("send_stage skip (%s): %s %s", verdict, thread_id, stage_key)
-        return f"skipped:{verdict}"
-    if verdict == "recover":
-        # Ambiguity resolves against the source of truth: the thread itself.
-        msgs = gm.fetch_thread(thread_id)
-        if gm.alex_replied_after(msgs, trigger_message_id):
-            ledger.mark_sent(thread_id, stage_key, recovered="backfilled-from-gmail")
-            return "skipped:recovered-already-sent"
-        if not ledger.takeover_send(thread_id, stage_key):
-            return "skipped:takeover-lost"
+    skip = _acquire_send(thread_id, stage_key, meta, trigger_message_id)
+    if skip:
+        return skip
 
-    ok, why = review_gate(thread_id, body, meta.get("template", stage_key))
-    if not ok:
-        ledger.mark_failed(thread_id, stage_key, f"review-blocked: {why}")
-        _escalate_review_block(thread_id, why, meta.get("template", stage_key))
-        return "no-send:review-blocked"
+    blocked = _review_or_block(thread_id, stage_key, body,
+                               meta.get("template", stage_key))
+    if blocked:
+        return blocked
 
     try:
         gm.send_reply(thread_id, relay, body)
@@ -943,9 +987,8 @@ def _confirms_booking(doc, cls, renter_text, now_az, msgs, message_id,
     doc = doc or {}
     if doc.get("state") != ledger.BOOKED:
         return False
-    try:
-        booked = datetime.fromisoformat(doc.get("booked_start_iso") or "")
-    except (ValueError, TypeError):
+    booked = _iso_dt(doc.get("booked_start_iso"))
+    if booked is None:
         return False
     if booked < now_az - timedelta(hours=1):
         return False             # an old showing: not what they're saying yes to
@@ -1077,11 +1120,8 @@ def _future_proposals(doc, now_az) -> list:
     """The times we proposed to this renter that have not passed."""
     out = []
     for iso in (doc or {}).get("proposed_slots_iso") or []:
-        try:
-            dt = datetime.fromisoformat(iso)
-        except (ValueError, TypeError):
-            continue
-        if dt > now_az:
+        dt = _iso_dt(iso)
+        if dt is not None and dt > now_az:
             out.append(dt)
     return out
 
@@ -1092,10 +1132,7 @@ def _offered_start(doc):
     doc = doc or {}
     if not doc.get("offered_event_id"):
         return None
-    try:
-        return datetime.fromisoformat(doc.get("offered_start_iso") or "")
-    except (ValueError, TypeError):
-        return None
+    return _iso_dt(doc.get("offered_start_iso"))
 
 
 def _book_named_time(thread_id, doc, first_name, address, relay, cls, named,
@@ -1198,25 +1235,17 @@ def book_accepted_offer(thread_id, doc, first_name, address, relay, message_id) 
         })
         return "shadowed"
 
-    verdict = ledger.reserve_send(thread_id, stage, {"template": "booking_fold"})
-    if verdict in ("already-sent", "in-flight"):
-        return f"skipped:{verdict}"
-    if verdict == "recover":
-        msgs = gm.fetch_thread(thread_id)
-        if gm.alex_replied_after(msgs, message_id):
-            ledger.mark_sent(thread_id, stage, recovered="backfilled")
-            return "skipped:recovered"
-        if not ledger.takeover_send(thread_id, stage):
-            return "skipped:takeover-lost"
+    skip = _acquire_send(thread_id, stage, {"template": "booking_fold"},
+                         message_id)
+    if skip:
+        return skip
 
     body = T.booking_confirmation(first_name, address,
                                   existing["when_human"], agent_name,
                                   gate_code=gate_code_for(address))
-    ok, why = review_gate(thread_id, body, "booking_fold")
-    if not ok:
-        ledger.mark_failed(thread_id, stage, f"review-blocked: {why}")
-        _escalate_review_block(thread_id, why, "booking_fold")
-        return "no-send:review-blocked"
+    blocked = _review_or_block(thread_id, stage, body, "booking_fold")
+    if blocked:
+        return blocked
     try:
         cal.fold_renter_into_event(existing["event"], first_name)  # event FIRST
         gm.send_reply(thread_id, relay, body)
@@ -1245,11 +1274,8 @@ def _we_offered(doc, start_az) -> bool:
     (a proposed slot or the standing offer)."""
     doc = doc or {}
     for iso in list(doc.get("proposed_slots_iso") or []) + [doc.get("offered_start_iso")]:
-        try:
-            if iso and datetime.fromisoformat(iso) == start_az:
-                return True
-        except (ValueError, TypeError):
-            continue
+        if _iso_dt(iso) == start_az:
+            return True
     return False
 
 
@@ -1409,14 +1435,7 @@ def _pick_proposed_slot(doc, cls, renter_text, now_az):
     the wrong time and she heard nothing. Match the time she named (the
     extractor's candidates, then her own digits); only a bare yes takes the
     first future proposal."""
-    future = []
-    for iso in (doc or {}).get("proposed_slots_iso") or []:
-        try:
-            c_dt = datetime.fromisoformat(iso)
-        except (ValueError, TypeError):
-            continue
-        if c_dt > now_az:
-            future.append(c_dt)
+    future = _future_proposals(doc, now_az)
     if not future:
         return None
     for c in (cls or {}).get("time_candidates") or []:
@@ -1801,28 +1820,19 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
             diff_s = abs((near["start_az"] - start_az).total_seconds())
             stage_probe = stage
             if diff_s <= 300:
-                verdict = ledger.reserve_send(
-                    thread_id, stage_probe, {"template": "booking_fold_snap"})
-                if verdict in ("already-sent", "in-flight"):
-                    return f"skipped:{verdict}"
-                if verdict == "recover":
-                    msgs2 = gm.fetch_thread(thread_id)
-                    if gm.alex_replied_after(msgs2, message_id):
-                        ledger.mark_sent(thread_id, stage_probe,
-                                         recovered="backfilled")
-                        return "skipped:recovered"
-                    if not ledger.takeover_send(thread_id, stage_probe):
-                        return "skipped:takeover-lost"
+                skip = _acquire_send(thread_id, stage_probe,
+                                     {"template": "booking_fold_snap"},
+                                     message_id)
+                if skip:
+                    return skip
                 agent_name = cal.agent_name_from_event(near["event"])
                 body = _with_lead(T.booking_confirmation(
                     first_name, address, near["when_human"], agent_name,
                     gate_code=gate_code_for(address)), lead)
-                ok, why = review_gate(thread_id, body, "booking_fold_snap")
-                if not ok:
-                    ledger.mark_failed(thread_id, stage_probe,
-                                       f"review-blocked: {why}")
-                    _escalate_review_block(thread_id, why, "booking_fold_snap")
-                    return "no-send:review-blocked"
+                blocked = _review_or_block(thread_id, stage_probe, body,
+                                           "booking_fold_snap")
+                if blocked:
+                    return blocked
                 try:
                     cal.fold_renter_into_event(near["event"], first_name)
                 except Exception as e:  # noqa: BLE001
@@ -1890,26 +1900,17 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
         return "shadowed"
 
     stage_probe = stage
-    verdict = ledger.reserve_send(thread_id, stage_probe,
-                                  {"template": "booking_new"})
-    if verdict in ("already-sent", "in-flight"):
-        return f"skipped:{verdict}"
-    if verdict == "recover":
-        msgs = gm.fetch_thread(thread_id)
-        if gm.alex_replied_after(msgs, message_id):
-            ledger.mark_sent(thread_id, stage_probe, recovered="backfilled")
-            return "skipped:recovered"
-        if not ledger.takeover_send(thread_id, stage_probe):
-            return "skipped:takeover-lost"
+    skip = _acquire_send(thread_id, stage_probe, {"template": "booking_new"},
+                         message_id)
+    if skip:
+        return skip
 
     body = _with_lead(T.booking_confirmation(first_name, address, when_human,
                                              agent["name"],
                                              gate_code=gate_code_for(address)), lead)
-    ok, why = review_gate(thread_id, body, "booking_new")
-    if not ok:
-        ledger.mark_failed(thread_id, stage_probe, f"review-blocked: {why}")
-        _escalate_review_block(thread_id, why, "booking_new")
-        return "no-send:review-blocked"
+    blocked = _review_or_block(thread_id, stage_probe, body, "booking_new")
+    if blocked:
+        return blocked
     try:
         event_id = cal.create_showing_event(address, first_name, start_az, agent)
     except Exception as e:  # noqa: BLE001
