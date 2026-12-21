@@ -1,26 +1,48 @@
 # Zillow Instant Responder
 
-Sub-30-second auto-reply to new Zillow rental inquiries. This is the "instant layer."
-The existing 5-minute sweep stays as the "smart layer" for booking/calendar.
+Sub-30-second auto-reply to new Zillow rental inquiries, and the SINGLE WRITER for
+every renter-facing send that follows: question handling, time parsing, booking,
+confirmations, counters, nudges. The Claude sweep is no longer a second writer —
+since the v2 rebuild (2026-07-28) it is a non-sending watchdog that POSTs
+`/reprocess` when it finds drift. See the header of `responder.py` for why.
 
 ## How it works
 
 ```
 New Zillow email lands in alex@azfoleyhomes.com
    -> Composio Gmail trigger fires a webhook POST to this service
-   -> service parses inquirer name + property address from the subject
-   -> sends Template 1 availability-ask in-thread (via Composio)
-   -> labels the thread zillow/awaiting-renter
+   -> secret -> extract -> self-send skip -> claim_message (dup delivery gate)
+   -> Composio full-thread fetch -> claim_content_hash (Zillow dup-copy gate)
+   -> alex_replied_after gate -> route:
+        new inquiry  : leased? -> leased reply
+                       | consolidate-first -> Template 1 availability-ask
+        known thread : Haiku classifies, code decides -> fold/book/counter/
+                       answer/apply-first/as-is/NEEDS_HUMAN
+   -> every send must first win a Firestore create-once lock (ledger.reserve_send);
+      no lock, no send, ever
+   -> labels the thread zillow/awaiting-renter (or handled / needs-reply)
 Renter has a reply in a few seconds, 24/7, independent of Alex's Mac.
 ```
 
-No AI in the hot path = no token cost, no Anthropic key, dirt cheap to run.
-`responder.py` is pure Python standard library — no pip install, no build step.
+Routes: `GET /` (health check), `POST /` (Composio trigger), `POST /reprocess` and
+`POST /send-approved` (the watchdog, authed with `REPROCESS_SECRET`), and
+`POST /hooks/website-lead/<token>` (Netlify form, see `website_lead.py`).
+
+Haiku micro-calls (classify/extract only) sit in the reply path, so the service does
+need `ANTHROPIC_API_KEY`. Dependencies are pinned in `requirements.txt` and installed
+by Render's `buildCommand` — see the pin comments there before bumping anything.
 
 ## What's already done (by Claude)
 
-- `responder.py` — the full webhook receiver + reply logic (idempotent, secret-verified)
+- `responder.py` — webhook receiver + routing + reply logic (idempotent, secret-verified)
+- `ledger.py` — Firestore ledger: create-once send locks, application/lease fields
+- `gmail_client.py` — Composio/Gmail calls and `extract_event()` payload parsing
+- `llm.py`, `templates.py`, `rules.py`, `calendar_logic.py`, `facts.py` — classify,
+  compose, and the booking/scheduling rules
+- `cron.py` — in-process 20-minute ticker (label retries, stuck sends, nudges, reminders)
+- `website_lead.py` — the Netlify website-form intake
 - `render.yaml` — one-file deploy config for Render
+- `tests/` — the pytest suite; `python -m pytest -q`
 - This runbook
 
 ## What only YOU can do (firm reasons)
@@ -59,23 +81,34 @@ The old key (`ck_7SYX8U2k...`) was pasted into a chat transcript, so treat it as
    - `AWAITING_RENTER_LABEL_ID` = `Label_1717014254813700027`  (zillow/awaiting-renter)
    - `HANDLED_LABEL_ID` = `Label_6932202305849666189`  (zillow/handled)
    - `WEBHOOK_SECRET` = make up a long random string; use the same value in Step 2's header
+   - `COMPOSIO_USER_ID`, `NEEDS_REPLY_LABEL_ID`, `ANTHROPIC_API_KEY`, `POKE_ENDPOINT`
+   - `DRY_RUN` = `true` until cutover (shadow mode), then flip to `false` to go live
+   - `GOOGLE_APPLICATION_CREDENTIALS` = `/etc/secrets/firebase-sa.json`, with the
+     firebase service-account JSON added as a Render **Secret File** named
+     `firebase-sa.json`. Never commit credentials.
+
+   `render.yaml` is the authority on this list; add any key it declares that the
+   dashboard is missing.
 5. Deploy. Copy the live URL (e.g. `https://zillow-instant-responder.onrender.com`) and
    paste it into the Composio trigger from Step 2.
 
 ### Step 4 — Test
 
-Hit the URL in a browser — you should see `zillow-instant-responder ok` (health check).
+Hit the URL in a browser — you should see `zillow-pipeline ok (dry_run=True)`
+(the health check echoes `DRY_RUN`, so expect `dry_run=False` once you are live).
 Then send a test Zillow-style inquiry (or wait for a real one) and confirm a reply goes
 out in seconds and the thread gets the `zillow/awaiting-renter` label.
 
 ## Notes / honesty
 
 - The exact Composio v3 execute endpoint path and trigger payload shape can drift with
-  their API version. `responder.py` is defensive about payload shape, but if the first
+  their API version. The parser is defensive about payload shape, but if the first
   real trigger logs a parse miss, send Claude the logged payload and it'll adjust
-  `extract_event()` in one edit.
-- Once this is live and confirmed, the 5-minute sweep can be slowed to ~10-15 min (it's
-  now just a backstop for booking replies), cutting cost further. Tell Claude when ready.
+  `extract_event()` in `gmail_client.py` in one edit.
+- The old 5-minute sweep is gone. Since the v2 rebuild this service owns every send and
+  the Claude sweep runs ~3x/day as a non-sending watchdog, POSTing `/reprocess` when it
+  spots drift; the 48h nudge and the ~3h showing reminder live in `cron.py` because that
+  cadence is too coarse for them.
 - If you ever want to avoid the monthly host cost, the alternative is running this on an
   always-on office machine behind a Cloudflare Tunnel — more setup, Mac/office-dependent,
   but $0/mo. Ask Claude if you want that path instead.
