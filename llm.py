@@ -12,6 +12,8 @@ import os
 import re
 from datetime import datetime, timedelta
 
+import rules
+
 log = logging.getLogger("zillow-instant.llm")
 
 # Dated snapshot pin (2026-08-30): the bare alias auto-follows whatever
@@ -83,28 +85,51 @@ Return:
 If the newest message mixes intents (question + time), pick the intent that drives scheduling and still fill question_text."""
 
 
-def _api_call(renter_text: str, transcript: str, now_phx: datetime) -> dict | None:
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        return None
+NOW_FMT = "%A, %B %d, %Y at %I:%M %p"
+
+
+def api_key() -> str:
+    return os.environ.get("ANTHROPIC_API_KEY", "")
+
+
+def _json_call(prompt: str, schema: dict, max_tokens: int,
+               what: str) -> dict | None:
+    """One Haiku call that returns schema-shaped JSON, or None on any failure.
+
+    Both model calls in this pipeline (classify + review) are the same six
+    steps - build client, create with a json_schema output format, pull the
+    text block, parse it - and were two hand-written copies of them. They had
+    already drifted: the review copy dated its prompt with
+    `utcnow() - 7 hours` instead of the Phoenix zone every other module uses.
+    The CALLER owns the fallback, which is the part that genuinely differs:
+    classify falls back to the regex parser, review fails open.
+    """
     try:
         import anthropic
-        client = anthropic.Anthropic(api_key=api_key, timeout=10.0, max_retries=1)
+        client = anthropic.Anthropic(api_key=api_key(), timeout=10.0,
+                                     max_retries=1)
         resp = client.messages.create(
             model=MODEL,
-            max_tokens=1536,
-            output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-            messages=[{"role": "user", "content": PROMPT.format(
-                now=now_phx.strftime("%A, %B %d, %Y at %I:%M %p"),
-                transcript=(transcript or "(no earlier messages)")[:9000],
-                renter_text=(renter_text or "")[:3000],
-            )}],
+            max_tokens=max_tokens,
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+            messages=[{"role": "user", "content": prompt}],
         )
         text = next((b.text for b in resp.content if b.type == "text"), "")
         return json.loads(text)
     except Exception as e:  # noqa: BLE001
-        log.error("Haiku classify failed, falling back to regex: %s", e)
+        log.error("Haiku %s failed: %s", what, e)
         return None
+
+
+def _classify_call(renter_text: str, transcript: str,
+                   now_phx: datetime) -> dict | None:
+    if not api_key():
+        return None
+    return _json_call(PROMPT.format(
+        now=now_phx.strftime(NOW_FMT),
+        transcript=(transcript or "(no earlier messages)")[:9000],
+        renter_text=(renter_text or "")[:3000],
+    ), SCHEMA, 1536, "classify (falling back to regex)")
 
 
 # ---------------------------------------------------------------- regex fallback
@@ -174,7 +199,7 @@ def classify_reply(renter_text: str, last_alex: str, now_phx: datetime,
     if transcript is None:
         transcript = (f"US: {last_alex or '(none)'}\n"
                       f"RENTER: {renter_text or ''}")
-    result = _api_call(renter_text, transcript, now_phx)
+    result = _classify_call(renter_text, transcript, now_phx)
     if result is None:
         result = _regex_classify(renter_text, now_phx)
     result.setdefault("time_candidates", [])
@@ -231,30 +256,19 @@ def review_reply(transcript: str, outgoing_body: str, template: str,
     """Second look before a renter-facing send. FAILS OPEN: any error means
     {"verdict": "send"} - the deterministic guards still stand, and a review
     outage must never stop the pipeline."""
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
+    if not api_key():
         return {"verdict": "send", "reason": "review-unavailable"}
-    try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=api_key, timeout=10.0, max_retries=1)
-        resp = client.messages.create(
-            model=MODEL,
-            max_tokens=256,
-            output_config={"format": {"type": "json_schema",
-                                      "schema": REVIEW_SCHEMA}},
-            messages=[{"role": "user", "content": REVIEW_PROMPT.format(
-                now=(now_phx or datetime.utcnow() - timedelta(hours=7)
-                     ).strftime("%A, %B %d, %Y at %I:%M %p"),
-                transcript=(transcript or "(none)")[:9000],
-                template=template or "unknown",
-                outgoing=(outgoing_body or "")[:4000],
-            )}],
-        )
-        text = next((b.text for b in resp.content if b.type == "text"), "")
-        out = json.loads(text)
-        if out.get("verdict") not in ("send", "block"):
-            return {"verdict": "send", "reason": "review-malformed"}
-        return out
-    except Exception as e:  # noqa: BLE001
-        log.error("review_reply failed (failing open): %s", e)
+    out = _json_call(REVIEW_PROMPT.format(
+        # Phoenix time from the real zone. This used to be
+        # `utcnow() - timedelta(hours=7)`, a hand-rolled copy of rules.AZ_TZ
+        # that also leaned on the deprecated naive utcnow().
+        now=(now_phx or datetime.now(rules.AZ_TZ)).strftime(NOW_FMT),
+        transcript=(transcript or "(none)")[:9000],
+        template=template or "unknown",
+        outgoing=(outgoing_body or "")[:4000],
+    ), REVIEW_SCHEMA, 256, "review (failing open)")
+    if out is None:
         return {"verdict": "send", "reason": "review-error"}
+    if out.get("verdict") not in ("send", "block"):
+        return {"verdict": "send", "reason": "review-malformed"}
+    return out
