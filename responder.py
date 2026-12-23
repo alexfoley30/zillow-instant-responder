@@ -178,9 +178,10 @@ def review_gate(thread_id: str, body: str, template: str,
     repeats an earlier send, or answers the wrong thing. FAILS OPEN - the
     deterministic guards still stand when the review can't run. Returns
     (ok, reason)."""
-    if template in ("approved_answer", "first_reply_fallback"):
-        # Alex's own words are never second-guessed; the fallback is a fixed
-        # thanks + application link with no claim to contradict.
+    if template in ("approved_answer", "first_reply_fallback", "voucher_hold"):
+        # Alex's own words are never second-guessed (an approved answer, his
+        # voucher holding line); the fallback is a fixed thanks + application
+        # link with no claim to contradict.
         return True, ""
     try:
         msgs = msgs or gm.fetch_thread(thread_id)
@@ -431,13 +432,17 @@ def handle_new_inquiry(thread_id: str, first_name: str, address: str,
 def _new_inquiry_attempt(thread_id, first_name, address, relay, renter_text,
                          message_id) -> str:
     ctx = {}
-    return _with_block_retry(
+    out = _with_block_retry(
         lambda: _handle_new_inquiry(thread_id, first_name, address, relay,
                                     renter_text, message_id, ctx),
         lambda template: _retry_on_their_day(
             thread_id, ctx.get("doc"), first_name, address, relay,
             ctx.get("cls"), renter_text, message_id, ctx.get("now_az"),
             stage="first_reply__retry", lead=ctx.get("lead", "")))
+    if ctx.get("voucher") and out in ("sent", "shadowed"):
+        # Every first reply built with this lead carries the holding line.
+        _note_voucher_hold(thread_id, first_name, address)
+    return out
 
 
 def _handle_new_inquiry(thread_id, first_name, address, relay, renter_text,
@@ -457,6 +462,10 @@ def _handle_new_inquiry(thread_id, first_name, address, relay, renter_text,
     clean = re.sub(r"https?://\S+", "", renter_text or "")
     has_q = "?" in clean
     rule = facts.standing_rule_for(renter_text) if has_q else None
+    if facts.is_voucher_question(clean):
+        # Alex's holding line leads the reply, the tour ask follows as usual,
+        # and nobody is pinged (2026-12-07). Asked without a "?" counts too.
+        rule = "voucher"
     answer = facts.ANSWER_LINES.get(rule) if rule else None
 
     now_az = datetime.now(AZ_TZ)
@@ -467,7 +476,8 @@ def _handle_new_inquiry(thread_id, first_name, address, relay, renter_text,
     lead = T._lead_block(ack, answer)
     doc = {"renter_name": first_name, "property_address": address,
            "relay_email": relay}
-    ctx.update(cls=cls, now_az=now_az, lead=lead, doc=doc)
+    ctx.update(cls=cls, now_az=now_az, lead=lead, doc=doc,
+               voucher=(rule == "voucher"))
 
     def _finish(result):
         if ack and result in ("sent", "shadowed"):
@@ -565,6 +575,9 @@ def route_question(thread_id: str, first_name: str, address: str, relay: str,
                           [AWAITING_LABEL], [NEEDS_REPLY_LABEL],
                           {"template": f"standing:{rule}"}, message_id)
 
+    # A "voucher" rule lands here on purpose: the first ask on a thread was
+    # answered with the holding line before this function ran (_handle_reply),
+    # so a voucher question that reaches it is a repeat and goes to Alex.
     # No standing rule: send NOTHING. The old "Great question! let me check"
     # ack meant every unknown question cost the renter two emails (Alex,
     # 8/5: "follow-up slop"). Escalate silently; Alex answers once via Poke
@@ -589,6 +602,137 @@ def handle_negotiation(thread_id: str, first_name: str, relay: str,
     if result in ("sent", "shadowed"):
         ledger.upsert_thread(thread_id, negotiation_acked=True)
     return result
+
+
+# ------------------------------------------------- housing voucher questions
+# Alex 2026-12-06: "it's always 'On that property I need to check with the
+# owner, I'll have to get back to you.' No matter what." (broker-approved).
+# 2026-12-07: the service sends that line itself, ONCE per thread, with no
+# Needs-you text. A repeat ask is never answered with the same line again; it
+# goes to Alex the way any open question does.
+
+VOUCHER_STAGE = "voucher_hold"   # one send doc per thread: the create-once lock
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").replace("\u2019", "'")).strip().lower()
+
+
+def _voucher_hold_already_sent(doc, msgs) -> bool:
+    """Has this thread already been told the holding line? The thread doc
+    says so, and so does the thread itself: a line Alex sent by hand (Night
+    Glow, 2026-12-06, through /send-approved) left no flag behind."""
+    if (doc or {}).get("voucher_hold_sent"):
+        return True
+    line = _squash(facts.VOUCHER_HOLD_LINE)
+    return any(gm.is_from_alex(m) and line in _squash(gm.msg_body(m))
+               for m in msgs or [])
+
+
+def _voucher_ask(doc, msgs, cls, renter_text, address):
+    """'first' | 'repeat' | None for a renter's reply. A question the
+    classifier pulled out that mentions a voucher counts, and so does a
+    message that reads as a voucher question on its own."""
+    question = (cls or {}).get("question_text") or ""
+    if not (facts.mentions_voucher(question)
+            or facts.is_voucher_question(renter_text)):
+        return None
+    try:
+        if rules.is_blocked_address(address, ledger.blocked_addresses()):
+            return None   # a leased home: the usual paths hand it to Alex
+    except Exception as e:  # noqa: BLE001 - never let the check crash a reply
+        log.error("voucher blocked-address check failed: %s", e)
+    return "repeat" if _voucher_hold_already_sent(doc, msgs) else "first"
+
+
+def _note_voucher_hold(thread_id, first_name, address, label=True):
+    """The holding line went out. Leave the trace Alex works from: a log
+    line, two fields on the thread doc, and the zillow/needs-reply label (he
+    still owes the renter the real answer). Never a text."""
+    log.info("VOUCHER HOLD sent %s (%s, %s): holding line only, no ping; "
+             "Alex owes the answer once he has checked with the owner",
+             thread_id, first_name, (address or "").split(",")[0])
+    try:
+        ledger.upsert_thread(thread_id, voucher_hold_sent=True,
+                             voucher_hold_at=datetime.now(AZ_TZ))
+    except Exception as e:  # noqa: BLE001 - the send lock + thread scan still guard
+        log.error("voucher hold flag failed %s: %s", thread_id, e)
+    if label and not dry_run():
+        try:
+            gm.modify_labels(thread_id, [NEEDS_REPLY_LABEL], [])
+        except Exception as e:  # noqa: BLE001
+            log.error("voucher needs-reply label failed %s: %s", thread_id, e)
+
+
+def _send_voucher_hold(thread_id, first_name, address, relay, message_id) -> str:
+    """The holding line as its own reply: greeting, Alex's words, signature.
+    The fixed stage key means a second attempt on the thread loses the send
+    lock, whatever the caller thought."""
+    result = send_stage(thread_id, VOUCHER_STAGE, relay,
+                        T.voucher_hold(first_name), [NEEDS_REPLY_LABEL], [],
+                        {"template": "voucher_hold"}, message_id)
+    if result in ("sent", "shadowed"):
+        _note_voucher_hold(thread_id, first_name, address, label=False)
+    return result
+
+
+# Scheduling outcomes after which the holding line is NOT sent on its own: a
+# newer renter message owns the reply, the home is leased, or the reply was
+# held for Alex (he is reading the thread either way).
+_VOUCHER_NO_FALLBACK = ("no-send:superseded-by-newer-message",
+                        "no-send:blocked-address", "no-send:review-blocked")
+
+
+def _settle_voucher_lead(thread_id, ctx, message_id, out):
+    """A reply that asked a voucher question AND for a tour gets ONE email:
+    the holding line in front of the scheduling reply. Record it when that
+    email went out; when the scheduling side sent nothing (already booked, no
+    open times), the line still goes, on its own."""
+    if out in ("sent", "shadowed"):
+        _note_voucher_hold(thread_id, ctx.get("first_name"), ctx.get("address"))
+    elif (out or "").startswith("no-send:") and out not in _VOUCHER_NO_FALLBACK:
+        held = _send_voucher_hold(thread_id, ctx.get("first_name"),
+                                  ctx.get("address"), ctx.get("relay"),
+                                  message_id)
+        log.info("voucher hold on its own after %s on %s: %s", out,
+                 thread_id, held)
+    return out
+
+
+def voucher_answer_owed(doc, msgs) -> bool:
+    """True while the holding line is the last thing our side said: the
+    renter is waiting on Alex, so a "just checking back in" nudge would read
+    wrong (cron). Anything sent after the hold, by Alex or the service, ends
+    it."""
+    doc = doc or {}
+    if not doc.get("voucher_hold_sent"):
+        return False
+    last = next((m for m in reversed(msgs or []) if gm.is_from_alex(m)), None)
+    if last is None:
+        return True
+    held_at, sent_at = doc.get("voucher_hold_at"), gm.msg_time(last)
+    try:
+        if held_at is not None and sent_at is not None:
+            # The stamp is written just after the send; two minutes covers
+            # the booking confirmation that can follow it in the same pass.
+            return sent_at <= held_at + timedelta(minutes=2)
+    except TypeError:  # a timestamp with no timezone: go by the text instead
+        pass
+    return _squash(facts.VOUCHER_HOLD_LINE) in _squash(gm.msg_body(last))
+
+
+def _last_own_word_at(doc):
+    """When the SERVICE last spoke for Alex in a way that waits on him: the
+    needs-you ping or the voucher holding line. /send-approved treats an Alex
+    message newer than this as a hand reply."""
+    ping_at = (doc or {}).get("last_needs_human_ping_at")
+    held_at = (doc or {}).get("voucher_hold_at")
+    if ping_at is None or held_at is None:
+        return ping_at if held_at is None else held_at
+    try:
+        return max(ping_at, held_at)
+    except TypeError:  # mixed timezone-aware and naive stamps
+        return ping_at
 
 
 # ---------------------------------------------------------------- reply path
@@ -630,12 +774,16 @@ def handle_reply(thread_id: str, doc: dict, msgs: list, renter_text: str,
         return _retry_on_their_day(
             thread_id, doc, ctx["first_name"], ctx["address"], ctx["relay"],
             ctx.get("cls"), renter_text, message_id, ctx.get("now_az"),
-            stage=f"reply__{message_id}__retry", msgs=msgs)
+            stage=f"reply__{message_id}__retry", msgs=msgs,
+            lead=ctx.get("voucher_lead", ""))
 
-    return _with_block_retry(
+    out = _with_block_retry(
         lambda: _handle_reply(thread_id, doc, msgs, renter_text, message_id,
                               ctx),
         _retry)
+    if ctx.get("voucher_lead"):
+        out = _settle_voucher_lead(thread_id, ctx, message_id, out)
+    return out
 
 
 def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
@@ -737,6 +885,29 @@ def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
             log.error("benign relabel failed: %s", e)
         return "no-send:benign"
 
+    # Housing voucher / Section 8 question: Alex's holding line, once per
+    # thread, no ping (2026-12-07). With a tour ask in the same message the
+    # line leads the scheduling reply, so the renter still gets ONE email and
+    # the showing flow runs exactly as it would without the question. Asked
+    # again after the line went out, it is never repeated: a plain question
+    # falls through to route_question and escalates as before, and a repeat
+    # tucked into a scheduling message pings Alex too.
+    voucher = _voucher_ask(doc, msgs, cls, renter_text, address)
+    if voucher == "repeat" and intent not in ("question", "other"):
+        needs_human(thread_id, first_name, address,
+                    "asked about a housing voucher again (holding line "
+                    "already sent): "
+                    f"{(cls.get('question_text') or renter_text)[:80]}")
+    elif voucher == "first":
+        if intent in ("propose_time", "vague_time"):
+            ctx["voucher_lead"] = facts.VOUCHER_HOLD_LINE + "\n\n"
+        else:
+            held = _send_voucher_hold(thread_id, first_name, address, relay,
+                                      message_id)
+            if intent not in ("accept_offer", "applied"):
+                return held
+    lead = ctx.get("voucher_lead", "")
+
     if intent == "negotiation":
         return handle_negotiation(thread_id, first_name, relay, message_id)
 
@@ -829,7 +1000,7 @@ def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
     if intent == "propose_time" or (intent == "vague_time" and any(
             i["kind"] == "window" for i in _expand_candidates(cls, now_az))):
         return book_proposed_time(thread_id, doc, first_name, address, relay,
-                                  cls, message_id, now_az)
+                                  cls, message_id, now_az, lead=lead)
 
     if intent == "vague_time":
         # CONSOLIDATE FIRST applies to vague replies too (2026-08-22, Jamie/
@@ -855,7 +1026,8 @@ def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
                 else:
                     when_h += f" or {second['when_human']}"
             result = send_stage(thread_id, f"reply__{message_id}", relay,
-                              T.offer_existing_reply(first_name, when_h),
+                              _with_lead(T.offer_existing_reply(first_name,
+                                                                when_h), lead),
                               [AWAITING_LABEL], [],
                               {"template": "offer_existing_reply"}, message_id)
             if result == "sent":
@@ -881,14 +1053,15 @@ def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
             result = _offer_times(thread_id, doc, first_name, address, relay,
                                   cls, renter_text, message_id, now_az,
                                   named_dates, wants_today=wants_today,
-                                  consolidate=False)
+                                  consolidate=False, lead=lead)
             if result is not None:
                 return result
             needs_human(thread_id, first_name, address,
                         f"flexible renter, no valid slots to offer: {renter_text[:60]}")
             return "no-send:needs-human"
         return send_stage(thread_id, f"reply__{message_id}", relay,
-                          T.windows_ask(first_name), [AWAITING_LABEL], [],
+                          _with_lead(T.windows_ask(first_name), lead),
+                          [AWAITING_LABEL], [],
                           {"template": "windows_ask"}, message_id)
 
     # other / unparseable: fail safe, never guess.
@@ -2230,11 +2403,13 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         msgs_chk = gm.fetch_thread(thread_id)
                         if msgs_chk and gm.is_from_alex(msgs_chk[-1]):
-                            ping_at = doc.get("last_needs_human_ping_at")
+                            # The voucher holding line is ours too, and Alex's
+                            # real answer is exactly what follows it.
+                            own_at = _last_own_word_at(doc)
                             m_at = gm.msg_time(msgs_chk[-1])
                             manual = True
-                            if ping_at is not None and m_at is not None:
-                                manual = m_at > ping_at
+                            if own_at is not None and m_at is not None:
+                                manual = m_at > own_at
                             if manual:
                                 self._send(200, "skipped:alex-replied-last")
                                 return

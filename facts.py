@@ -20,7 +20,52 @@ import re
 # the normal question path instead of auto-declining.
 _PROP = r"(?:the|this|your|my|that) (?:home|house|property|place)"
 
+# Housing voucher / Section 8 / housing assistance questions get Alex's exact
+# holding line, once per thread, and nothing else on the subject (Alex
+# 2026-12-06: "it's always 'On that property I need to check with the owner,
+# I'll have to get back to you.' No matter what.", "that is what my broker has
+# advised us to say as well"; 2026-12-07: the responder sends it on its own
+# instead of pinging him for each one). First case: Night Glow, 2026-12-06,
+# "Will you accept a voucher for this property?". Never reword it, never add
+# a yes, a no, or anything about income or the law next to it.
+VOUCHER_HOLD_LINE = ("On that property I need to check with the owner, I'll "
+                     "have to get back to you.")
+
+_VOUCHER_TERM = re.compile(
+    r"\bvouchers?\b|\bsect?(?:ion)?\.?[\s-]*(?:8|eight)\b|"
+    r"\bhousing (?:assistance|choice|authority|program|subsid\w+)\b|"
+    r"\b(?:rental|rent) assistance\b|\bsubsidized (?:housing|rent)\b|"
+    r"\bhcv\b|\bhud\b|\bvash\b", re.IGNORECASE)
+
+# A voucher mention counts as a QUESTION when the message asks something: a
+# "?" anywhere (the same test every other standing rule gets on a first
+# message) or asking words, since plenty of renters skip the question mark
+# ("do you accept section 8"). A bare statement ("I have a voucher, I'd like a
+# tour") is not a question and keeps the reply it always got.
+_ASKING = re.compile(
+    r"\?|\b(?:do|does|did|will|would|can|could|is|are)\s+"
+    r"(?:you|u|ya|y'?all|they|the\s+\w+|this|that|it|i|we)\b|"
+    r"\baccept\w*\b|\btak(?:e|es|ing)\b|\ballow\w*\b|\bwork(?:s|ing)? with\b|"
+    r"\bok(?:ay)? with\b|\bwonder\w*\b|\bcurious\b|"
+    r"\b(?:want|wanted|need|needed|like) to know\b|\blet me know\b|"
+    r"\b(?:if|whether) (?:you|u|they|the\s+\w+|this|that|it)\b", re.IGNORECASE)
+
+
+def mentions_voucher(text: str) -> bool:
+    return bool(_VOUCHER_TERM.search(text or ""))
+
+
+def is_voucher_question(text: str) -> bool:
+    """A renter asking whether a voucher / Section 8 / housing assistance works
+    for the home. Links are dropped first: URL query strings carry "?"."""
+    t = re.sub(r"https?://\S+", "", text or "")
+    return bool(_VOUCHER_TERM.search(t) and _ASKING.search(t))
+
+
 _RULES = [
+    # voucher / Section 8: FIRST on purpose. "Do I qualify with Section 8?"
+    # must never fall through to the requirements rule and its 3x-income line.
+    ("voucher", _VOUCHER_TERM),
     # business operation / sublease / STR arbitrage: blanket brokerage decline
     # (Alex 2026-08-18, Tynisha at New Town asked about running a licensed
     # home-healthcare business from the property). The decline reason is ALWAYS
@@ -144,12 +189,13 @@ ANSWER_LINES = {
     "apply_first": ("On pricing - the best first step is getting an application "
                     "in; the owner reviews offers from applicants."),
     "application_request": APPLICATION_LINE,
+    "voucher": VOUCHER_HOLD_LINE,
 }
 
 
 def standing_rule_for(question_text: str) -> str | None:
     """Return the rule key for a question, or None if no standing rule applies:
-    floor_plan | apply_first | as_is | appliances | fair_housing"""
+    voucher | floor_plan | apply_first | as_is | appliances | fair_housing ..."""
     if not question_text:
         return None
     for key, rx in _RULES:

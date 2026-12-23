@@ -37,6 +37,7 @@ BLOCKED_ADDRESSES = [
     "30209 N Yucca Dr",      # Florence 85132 - lease 5171 fully executed 2026-11-02, move-in 11/4 (added by the 11/14 audit)
     "1018 E Marigold Ln",    # lease fully executed 2026-11-06, move-in 12/12, Zillow off market (added by the 11/14 audit)
     "2701 E Willetta St",    # Phoenix 85008 - off market 2026-11-22, renting to Jose (Alex)
+    "250 W Queen Creek Rd",  # Chandler 85248 #102 - lease signed 2026-12-01, move-in 12/19 (Alex 2026-12-07)
 ]
 
 
