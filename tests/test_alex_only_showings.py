@@ -90,7 +90,9 @@ def test_counter_offers_skip_alex_busy_times():
 # cheer, got countered, the review gate blocked the counter, lead sat).
 
 WED_530 = datetime(2026, 10, 28, 17, 30, tzinfo=AZ)
-CHEER = _ev("Brooklyn cheer", datetime(2026, 10, 28, 17, 30, tzinfo=AZ),
+DENTIST = _ev("Dentist", datetime(2026, 10, 28, 17, 30, tzinfo=AZ),
+              datetime(2026, 10, 28, 19, 30, tzinfo=AZ))
+CHEER = _ev("Brooklyn  cheer", datetime(2026, 10, 28, 17, 30, tzinfo=AZ),
             datetime(2026, 10, 28, 19, 30, tzinfo=AZ))
 
 
@@ -105,14 +107,14 @@ def _showing(agent, start, end, where="2118 S El Marino, Mesa, AZ 85202"):
 # the ladder still decides whether a renter's time is bookable, but the
 # showing is always booked on Alex; jace_cover says he is double-booked.
 def test_renter_time_alex_busy_books_on_alex_flagged():
-    v = cal.validate_slot(WED_530, ADDR, [CHEER], now_az=NOW, allow_cover=True)
+    v = cal.validate_slot(WED_530, ADDR, [DENTIST], now_az=NOW, allow_cover=True)
     assert v["ok"] and v["agent"] == rules.ALEX and v["jace_cover"] == "alex-busy"
 
 
 def test_alex_and_jace_busy_still_books_on_alex():
     jace = _showing(rules.JACE, datetime(2026, 10, 28, 17, 15, tzinfo=AZ),
                     datetime(2026, 10, 28, 17, 45, tzinfo=AZ))
-    v = cal.validate_slot(WED_530, ADDR, [CHEER, jace], now_az=NOW, allow_cover=True)
+    v = cal.validate_slot(WED_530, ADDR, [DENTIST, jace], now_az=NOW, allow_cover=True)
     assert v["ok"] and v["agent"] == rules.ALEX and v["jace_cover"] == "alex-busy"
 
 
@@ -121,7 +123,7 @@ def test_all_three_busy_counters():
                     datetime(2026, 10, 28, 17, 45, tzinfo=AZ))
     rhett = _showing(rules.RHETT, datetime(2026, 10, 28, 17, 30, tzinfo=AZ),
                      datetime(2026, 10, 28, 18, 0, tzinfo=AZ))
-    v = cal.validate_slot(WED_530, ADDR, [CHEER, jace, rhett], now_az=NOW, allow_cover=True)
+    v = cal.validate_slot(WED_530, ADDR, [DENTIST, jace, rhett], now_az=NOW, allow_cover=True)
     assert not v["ok"] and v["reason"] == "alex-busy"
 
 
@@ -154,7 +156,7 @@ def test_alex_away_still_books_on_alex_while_team_can_cover():
 
 
 def test_counters_stay_alex_only():
-    v = cal.validate_slot(WED_530, ADDR, [CHEER], now_az=NOW)
+    v = cal.validate_slot(WED_530, ADDR, [DENTIST], now_az=NOW)
     assert v == {"ok": False, "reason": "alex-busy", "fold": None}
 
 
@@ -179,3 +181,18 @@ def test_double_booked_fyi_goes_to_alert_email(monkeypatch):
     assert responder._booked_fyi("Booked, you're double-booked: Sam at 2118 S El Marino")
     assert sent and sent[0][0].startswith("Booked, you're double-booked")
     assert "Delegate" in sent[0][1]
+
+
+# ---- Bre takes Brooklyn to cheer (Alex 2026-12-22), so it never makes him busy.
+
+def test_brooklyn_cheer_does_not_make_alex_busy():
+    v = cal.validate_slot(WED_530, ADDR, [CHEER], now_az=NOW)
+    assert v["ok"] and v["agent"] == rules.ALEX and v["jace_cover"] is None
+
+
+def test_other_kid_events_still_count():
+    lesson = _ev("brooklyn private lesson gilbert",
+                 datetime(2026, 10, 28, 17, 30, tzinfo=AZ),
+                 datetime(2026, 10, 28, 18, 30, tzinfo=AZ))
+    v = cal.validate_slot(WED_530, ADDR, [lesson], now_az=NOW)
+    assert v == {"ok": False, "reason": "alex-busy", "fold": None}
