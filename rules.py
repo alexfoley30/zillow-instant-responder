@@ -43,6 +43,15 @@ _AWAY_RE = re.compile(
     r"lodge|resort)", re.IGNORECASE)
 
 
+# Family events on Alex's calendar that somebody else handles, so they never
+# make him busy (Alex 2026-12-22: "Bre takes Brooklyn to cheer, not me").
+_NOT_ALEX_RE = re.compile(r"\bbrook(?:lyn|ie)\b.*\bcheer\b", re.IGNORECASE)
+
+
+def not_alex_event(ev: dict) -> bool:
+    return bool(_NOT_ALEX_RE.search(str(ev.get("summary", ""))))
+
+
 def number_and_core(address: str):
     """'3309 E San Remo Ave' -> ('3309', 'san remo'); (None, None) if unparseable."""
     tokens = re.findall(r"[a-z0-9']+", (address or "").lower())

@@ -323,6 +323,8 @@ def _agent_conflict(who: dict, address: str, start_az: datetime,
     for ev in day_events:
         if _event_agent(ev) != key:
             continue
+        if key == "alex" and rules.not_alex_event(ev):
+            continue
         s, e = _ev_start(ev), _ev_end(ev)
         if not s or not e:
             continue

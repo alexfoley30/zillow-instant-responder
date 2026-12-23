@@ -204,6 +204,8 @@ REVIEW_PROMPT = """You are the final proofreading gate for an automated rental-s
 
 Current date/time in Phoenix, Arizona: {now}. Resolve the renter's relative days against it ("this Wednesday" means the next Wednesday from today). If the reply confirms a day and time the renter proposed themselves, that is a match, not a contradiction.
 
+Which weekday each date falls on, computed by the calendar: {calendar}. Never work out a weekday yourself, and never block because you think a date is a different weekday or outside the showing hours: the system checked both before writing the reply.
+
 Block the reply ONLY if it clearly does one of these:
 1. Contradicts something the renter said (offers or confirms a time they said they cannot do, ignores a stated constraint like "only after 6pm", says "see you then" for a slot they declined).
 2. Repeats a previous outgoing message nearly verbatim (the renter already received this exact ask or offer). EXCEPTION: a showing_reminder template is a scheduled reminder about an already-confirmed tour - restating the time, address and who is meeting them is its whole job, so never block it merely for overlapping the booking confirmation. Block a reminder only if the tour it names was cancelled or the renter already said they cannot make it.
@@ -226,6 +228,38 @@ Reply about to be sent (template: {template}):
 ---"""
 
 
+_MONTHS = ["january", "february", "march", "april", "may", "june", "july",
+           "august", "september", "october", "november", "december"]
+_DATE_IS_WEEKDAY_RE = re.compile(
+    rf"\b({'|'.join(_MONTHS)})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(\d{{4}}))?,?"
+    rf"\s+(?:is|falls on|was)\s+(?:actually\s+)?(?:an?\s+)?({'|'.join(_WEEKDAYS)})\b",
+    re.IGNORECASE)
+
+
+def _calendar_line(now_phx: datetime, days: int = 60) -> str:
+    """'Tue Dec 22, Wed Dec 23, ...' so the reviewer reads weekdays instead
+    of guessing them."""
+    return ", ".join((now_phx + timedelta(days=i)).strftime("%a %b %-d")
+                     for i in range(days))
+
+
+def _wrong_weekday_claim(reason: str, now_phx: datetime) -> bool:
+    """True when a block rests on a weekday the calendar says is wrong. Kilah
+    2026-12-22 (1657 E Renegade Trl): she asked for December 30th at 4:30pm
+    and a good booking was held because "December 30, 2026 is a Tuesday, not
+    Wednesday". It is a Wednesday."""
+    for month, day, year, weekday in _DATE_IS_WEEKDAY_RE.findall(reason or ""):
+        m = _MONTHS.index(month.lower()) + 1
+        y = int(year) if year else now_phx.year + (m < now_phx.month)
+        try:
+            actual = datetime(y, m, int(day)).weekday()
+        except ValueError:
+            continue
+        if actual != _WEEKDAYS.index(weekday.lower()):
+            return True
+    return False
+
+
 def review_reply(transcript: str, outgoing_body: str, template: str,
                  now_phx: datetime = None) -> dict:
     """Second look before a renter-facing send. FAILS OPEN: any error means
@@ -234,6 +268,7 @@ def review_reply(transcript: str, outgoing_body: str, template: str,
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         return {"verdict": "send", "reason": "review-unavailable"}
+    now_phx = now_phx or datetime.utcnow() - timedelta(hours=7)
     try:
         import anthropic
         client = anthropic.Anthropic(api_key=api_key, timeout=10.0, max_retries=1)
@@ -243,8 +278,8 @@ def review_reply(transcript: str, outgoing_body: str, template: str,
             output_config={"format": {"type": "json_schema",
                                       "schema": REVIEW_SCHEMA}},
             messages=[{"role": "user", "content": REVIEW_PROMPT.format(
-                now=(now_phx or datetime.utcnow() - timedelta(hours=7)
-                     ).strftime("%A, %B %d, %Y at %I:%M %p"),
+                now=now_phx.strftime("%A, %B %d, %Y at %I:%M %p"),
+                calendar=_calendar_line(now_phx),
                 transcript=(transcript or "(none)")[:9000],
                 template=template or "unknown",
                 outgoing=(outgoing_body or "")[:4000],
@@ -254,6 +289,10 @@ def review_reply(transcript: str, outgoing_body: str, template: str,
         out = json.loads(text)
         if out.get("verdict") not in ("send", "block"):
             return {"verdict": "send", "reason": "review-malformed"}
+        if (out["verdict"] == "block"
+                and _wrong_weekday_claim(out.get("reason"), now_phx)):
+            log.warning("review block ignored, wrong weekday: %s", out["reason"])
+            return {"verdict": "send", "reason": "review-wrong-weekday"}
         return out
     except Exception as e:  # noqa: BLE001
         log.error("review_reply failed (failing open): %s", e)
