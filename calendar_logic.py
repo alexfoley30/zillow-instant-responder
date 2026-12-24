@@ -44,24 +44,24 @@ def _ev_text(ev: dict) -> str:
                      str(ev.get("description", ""))]).lower()
 
 
-def _ev_start(ev: dict) -> datetime | None:
-    raw = (ev.get("start") or {}).get("dateTime")
+def _ev_edge(ev: dict, which: str) -> datetime | None:
+    """One end of a timed calendar event. None for an all-day event (no
+    dateTime) or an unparseable stamp - callers treat None as 'not a showing'."""
+    raw = (ev.get(which) or {}).get("dateTime")
     if not raw:
-        return None  # all-day events aren't showings
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
         return None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+
+
+def _ev_start(ev: dict) -> datetime | None:
+    return _ev_edge(ev, "start")
 
 
 def _ev_end(ev: dict) -> datetime | None:
-    raw = (ev.get("end") or {}).get("dateTime")
-    if not raw:
-        return None
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+    return _ev_edge(ev, "end")
 
 
 def _declined_by_me(ev: dict) -> bool:
