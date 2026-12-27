@@ -218,6 +218,62 @@ def _escalate_review_block(thread_id: str, reason: str, template: str):
                 urgent=True)
 
 
+def _acquire_send_lock(thread_id: str, stage_key: str, meta: dict,
+                       trigger_message_id: str = "",
+                       recovered: str = "skipped:recovered") -> str | None:
+    """Win the Firestore send lock for (thread, stage), or say why not.
+
+    None means we own the lock and the caller may send. A string is the
+    caller's own return value: the send must NOT happen.
+
+    One copy of the reserve -> Gmail-check -> takeover dance that used to be
+    written out in send_stage, book_accepted_offer and both halves of
+    _book_valid_slot. `recovered` keeps send_stage's longer wording, which
+    leaves the service as an HTTP response body.
+    """
+    verdict = ledger.reserve_send(thread_id, stage_key, meta)
+    if verdict in ("already-sent", "in-flight"):
+        log.info("send lock skip (%s): %s %s", verdict, thread_id, stage_key)
+        return f"skipped:{verdict}"
+    if verdict == "recover":
+        # Ambiguity resolves against the source of truth: the thread itself.
+        msgs = gm.fetch_thread(thread_id)
+        if gm.alex_replied_after(msgs, trigger_message_id):
+            ledger.mark_sent(thread_id, stage_key,
+                             recovered="backfilled-from-gmail")
+            return recovered
+        if not ledger.takeover_send(thread_id, stage_key):
+            return "skipped:takeover-lost"
+    return None
+
+
+def _review_or_fail(thread_id: str, stage_key: str, body: str,
+                    template: str) -> str | None:
+    """Pre-send review for a reply that already holds the send lock. None
+    means send it; a string is the caller's return value, with the block
+    already recorded on the send doc and escalated."""
+    ok, why = review_gate(thread_id, body, template)
+    if ok:
+        return None
+    ledger.mark_failed(thread_id, stage_key, f"review-blocked: {why}")
+    _escalate_review_block(thread_id, why, template)
+    return "no-send:review-blocked"
+
+
+def _apply_labels(thread_id: str, stage_key: str, add: list, remove: list,
+                  what: str = "send"):
+    """Label the thread after a successful send. A label failure NEVER
+    triggers a resend: it is queued for the cron retry instead."""
+    if not add and not remove:
+        return
+    try:
+        gm.modify_labels(thread_id, add, remove)
+    except Exception as e:  # noqa: BLE001
+        ledger.set_labels_pending(thread_id, stage_key, add, remove)
+        log.error("label failed %s %s after %s (queued for retry): %s",
+                  thread_id, stage_key, what, e)
+
+
 def send_stage(thread_id: str, stage_key: str, relay: str, body: str,
                labels_add: list, labels_remove: list, meta: dict,
                trigger_message_id: str = "") -> str:
@@ -244,24 +300,15 @@ def send_stage(thread_id: str, stage_key: str, relay: str, body: str,
         log.info("SHADOW %s %s", thread_id, stage_key)
         return "shadowed"
 
-    verdict = ledger.reserve_send(thread_id, stage_key, meta)
-    if verdict in ("already-sent", "in-flight"):
-        log.info("send_stage skip (%s): %s %s", verdict, thread_id, stage_key)
-        return f"skipped:{verdict}"
-    if verdict == "recover":
-        # Ambiguity resolves against the source of truth: the thread itself.
-        msgs = gm.fetch_thread(thread_id)
-        if gm.alex_replied_after(msgs, trigger_message_id):
-            ledger.mark_sent(thread_id, stage_key, recovered="backfilled-from-gmail")
-            return "skipped:recovered-already-sent"
-        if not ledger.takeover_send(thread_id, stage_key):
-            return "skipped:takeover-lost"
+    held = _acquire_send_lock(thread_id, stage_key, meta, trigger_message_id,
+                              recovered="skipped:recovered-already-sent")
+    if held:
+        return held
 
-    ok, why = review_gate(thread_id, body, meta.get("template", stage_key))
-    if not ok:
-        ledger.mark_failed(thread_id, stage_key, f"review-blocked: {why}")
-        _escalate_review_block(thread_id, why, meta.get("template", stage_key))
-        return "no-send:review-blocked"
+    held = _review_or_fail(thread_id, stage_key, body,
+                           meta.get("template", stage_key))
+    if held:
+        return held
 
     try:
         gm.send_reply(thread_id, relay, body)
@@ -276,12 +323,7 @@ def send_stage(thread_id: str, stage_key: str, relay: str, body: str,
     except Exception:  # noqa: BLE001 - bookkeeping only, never blocks
         pass
 
-    try:
-        if labels_add or labels_remove:
-            gm.modify_labels(thread_id, labels_add, labels_remove)
-    except Exception as e:  # noqa: BLE001 - label failure NEVER triggers a resend
-        log.error("label failed %s %s (queued for retry): %s", thread_id, stage_key, e)
-        ledger.set_labels_pending(thread_id, stage_key, labels_add, labels_remove)
+    _apply_labels(thread_id, stage_key, labels_add, labels_remove, "send")
 
     return "sent"
 
@@ -1198,25 +1240,17 @@ def book_accepted_offer(thread_id, doc, first_name, address, relay, message_id) 
         })
         return "shadowed"
 
-    verdict = ledger.reserve_send(thread_id, stage, {"template": "booking_fold"})
-    if verdict in ("already-sent", "in-flight"):
-        return f"skipped:{verdict}"
-    if verdict == "recover":
-        msgs = gm.fetch_thread(thread_id)
-        if gm.alex_replied_after(msgs, message_id):
-            ledger.mark_sent(thread_id, stage, recovered="backfilled")
-            return "skipped:recovered"
-        if not ledger.takeover_send(thread_id, stage):
-            return "skipped:takeover-lost"
+    held = _acquire_send_lock(thread_id, stage, {"template": "booking_fold"},
+                              message_id)
+    if held:
+        return held
 
     body = T.booking_confirmation(first_name, address,
                                   existing["when_human"], agent_name,
                                   gate_code=gate_code_for(address))
-    ok, why = review_gate(thread_id, body, "booking_fold")
-    if not ok:
-        ledger.mark_failed(thread_id, stage, f"review-blocked: {why}")
-        _escalate_review_block(thread_id, why, "booking_fold")
-        return "no-send:review-blocked"
+    held = _review_or_fail(thread_id, stage, body, "booking_fold")
+    if held:
+        return held
     try:
         cal.fold_renter_into_event(existing["event"], first_name)  # event FIRST
         gm.send_reply(thread_id, relay, body)
@@ -1224,11 +1258,7 @@ def book_accepted_offer(thread_id, doc, first_name, address, relay, message_id) 
         ledger.mark_failed(thread_id, stage, str(e))
         return "skipped:book-failed"
     ledger.mark_sent(thread_id, stage, event_id=event_id)
-    try:
-        gm.modify_labels(thread_id, [HANDLED_LABEL], [AWAITING_LABEL])
-    except Exception as e:  # noqa: BLE001
-        ledger.set_labels_pending(thread_id, stage, [HANDLED_LABEL], [AWAITING_LABEL])
-        log.error("label failed after fold: %s", e)
+    _apply_labels(thread_id, stage, [HANDLED_LABEL], [AWAITING_LABEL], "fold")
     ledger.transition(thread_id, ledger.BOOKED, event_id=event_id,
                       booked_start_iso=existing["start_az"].isoformat(),
                       agent=agent_name)
@@ -1801,28 +1831,19 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
             diff_s = abs((near["start_az"] - start_az).total_seconds())
             stage_probe = stage
             if diff_s <= 300:
-                verdict = ledger.reserve_send(
-                    thread_id, stage_probe, {"template": "booking_fold_snap"})
-                if verdict in ("already-sent", "in-flight"):
-                    return f"skipped:{verdict}"
-                if verdict == "recover":
-                    msgs2 = gm.fetch_thread(thread_id)
-                    if gm.alex_replied_after(msgs2, message_id):
-                        ledger.mark_sent(thread_id, stage_probe,
-                                         recovered="backfilled")
-                        return "skipped:recovered"
-                    if not ledger.takeover_send(thread_id, stage_probe):
-                        return "skipped:takeover-lost"
+                held = _acquire_send_lock(
+                    thread_id, stage_probe, {"template": "booking_fold_snap"},
+                    message_id)
+                if held:
+                    return held
                 agent_name = cal.agent_name_from_event(near["event"])
                 body = _with_lead(T.booking_confirmation(
                     first_name, address, near["when_human"], agent_name,
                     gate_code=gate_code_for(address)), lead)
-                ok, why = review_gate(thread_id, body, "booking_fold_snap")
-                if not ok:
-                    ledger.mark_failed(thread_id, stage_probe,
-                                       f"review-blocked: {why}")
-                    _escalate_review_block(thread_id, why, "booking_fold_snap")
-                    return "no-send:review-blocked"
+                held = _review_or_fail(thread_id, stage_probe, body,
+                                       "booking_fold_snap")
+                if held:
+                    return held
                 try:
                     cal.fold_renter_into_event(near["event"], first_name)
                 except Exception as e:  # noqa: BLE001
@@ -1837,14 +1858,8 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
                 ledger.mark_sent(thread_id, stage_probe, event_id=ev_id)
                 ledger.transition(thread_id, ledger.BOOKED, event_id=ev_id,
                                   snap_offered=True)
-                try:
-                    gm.modify_labels(thread_id, [HANDLED_LABEL],
-                                     [AWAITING_LABEL])
-                except Exception as e:  # noqa: BLE001
-                    ledger.set_labels_pending(thread_id, stage_probe,
-                                              [HANDLED_LABEL],
-                                              [AWAITING_LABEL])
-                    log.error("label failed after snap fold: %s", e)
+                _apply_labels(thread_id, stage_probe, [HANDLED_LABEL],
+                              [AWAITING_LABEL], "snap fold")
                 try:
                     _booked_fyi(
                         f"Booked (joined existing): {first_name} - "
@@ -1890,26 +1905,17 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
         return "shadowed"
 
     stage_probe = stage
-    verdict = ledger.reserve_send(thread_id, stage_probe,
-                                  {"template": "booking_new"})
-    if verdict in ("already-sent", "in-flight"):
-        return f"skipped:{verdict}"
-    if verdict == "recover":
-        msgs = gm.fetch_thread(thread_id)
-        if gm.alex_replied_after(msgs, message_id):
-            ledger.mark_sent(thread_id, stage_probe, recovered="backfilled")
-            return "skipped:recovered"
-        if not ledger.takeover_send(thread_id, stage_probe):
-            return "skipped:takeover-lost"
+    held = _acquire_send_lock(thread_id, stage_probe,
+                              {"template": "booking_new"}, message_id)
+    if held:
+        return held
 
     body = _with_lead(T.booking_confirmation(first_name, address, when_human,
                                              agent["name"],
                                              gate_code=gate_code_for(address)), lead)
-    ok, why = review_gate(thread_id, body, "booking_new")
-    if not ok:
-        ledger.mark_failed(thread_id, stage_probe, f"review-blocked: {why}")
-        _escalate_review_block(thread_id, why, "booking_new")
-        return "no-send:review-blocked"
+    held = _review_or_fail(thread_id, stage_probe, body, "booking_new")
+    if held:
+        return held
     try:
         event_id = cal.create_showing_event(address, first_name, start_az, agent)
     except Exception as e:  # noqa: BLE001
@@ -1922,12 +1928,8 @@ def _book_valid_slot(thread_id, doc, first_name, address, relay, start_az, v,
                            f"event_id={event_id}")
         return "skipped:send-failed-event-created"
     ledger.mark_sent(thread_id, stage_probe, event_id=event_id)
-    try:
-        gm.modify_labels(thread_id, [HANDLED_LABEL], [AWAITING_LABEL])
-    except Exception as e:  # noqa: BLE001
-        ledger.set_labels_pending(thread_id, stage_probe,
-                                  [HANDLED_LABEL], [AWAITING_LABEL])
-        log.error("label failed after booking: %s", e)
+    _apply_labels(thread_id, stage_probe, [HANDLED_LABEL], [AWAITING_LABEL],
+                  "booking")
     ledger.transition(thread_id, ledger.BOOKED, event_id=event_id,
                       booked_start_iso=start_az.isoformat(), agent=agent["name"])
     # Booked FYI on EVERY booking (Alex 2026-08-23: v2 only pinged cover
