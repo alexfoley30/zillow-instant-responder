@@ -83,28 +83,44 @@ Return:
 If the newest message mixes intents (question + time), pick the intent that drives scheduling and still fill question_text."""
 
 
-def _api_call(renter_text: str, transcript: str, now_phx: datetime) -> dict | None:
+def _haiku_json(prompt: str, schema: dict, max_tokens: int,
+                what: str) -> dict | None:
+    """One Haiku call whose answer must be JSON matching `schema`.
+
+    The ONLY place this module talks to the API. Returns the parsed object,
+    or None when anything at all went wrong (no key, API error, unparseable
+    body) - the caller owns the fallback, because the two differ on purpose:
+    classify_reply falls back to regex, review_reply fails open.
+    """
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         return None
     try:
         import anthropic
-        client = anthropic.Anthropic(api_key=api_key, timeout=10.0, max_retries=1)
+        client = anthropic.Anthropic(api_key=api_key, timeout=10.0,
+                                     max_retries=1)
         resp = client.messages.create(
             model=MODEL,
-            max_tokens=1536,
-            output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-            messages=[{"role": "user", "content": PROMPT.format(
-                now=now_phx.strftime("%A, %B %d, %Y at %I:%M %p"),
-                transcript=(transcript or "(no earlier messages)")[:9000],
-                renter_text=(renter_text or "")[:3000],
-            )}],
+            max_tokens=max_tokens,
+            output_config={"format": {"type": "json_schema",
+                                      "schema": schema}},
+            messages=[{"role": "user", "content": prompt}],
         )
         text = next((b.text for b in resp.content if b.type == "text"), "")
         return json.loads(text)
     except Exception as e:  # noqa: BLE001
-        log.error("Haiku classify failed, falling back to regex: %s", e)
+        log.error("Haiku %s failed: %s", what, e)
         return None
+
+
+def _api_call(renter_text: str, transcript: str, now_phx: datetime) -> dict | None:
+    return _haiku_json(
+        PROMPT.format(
+            now=now_phx.strftime("%A, %B %d, %Y at %I:%M %p"),
+            transcript=(transcript or "(no earlier messages)")[:9000],
+            renter_text=(renter_text or "")[:3000],
+        ),
+        SCHEMA, 1536, "classify (falling back to regex)")
 
 
 # ---------------------------------------------------------------- regex fallback
@@ -265,35 +281,24 @@ def review_reply(transcript: str, outgoing_body: str, template: str,
     """Second look before a renter-facing send. FAILS OPEN: any error means
     {"verdict": "send"} - the deterministic guards still stand, and a review
     outage must never stop the pipeline."""
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
+    if not os.environ.get("ANTHROPIC_API_KEY", ""):
         return {"verdict": "send", "reason": "review-unavailable"}
     now_phx = now_phx or datetime.utcnow() - timedelta(hours=7)
-    try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=api_key, timeout=10.0, max_retries=1)
-        resp = client.messages.create(
-            model=MODEL,
-            max_tokens=256,
-            output_config={"format": {"type": "json_schema",
-                                      "schema": REVIEW_SCHEMA}},
-            messages=[{"role": "user", "content": REVIEW_PROMPT.format(
-                now=now_phx.strftime("%A, %B %d, %Y at %I:%M %p"),
-                calendar=_calendar_line(now_phx),
-                transcript=(transcript or "(none)")[:9000],
-                template=template or "unknown",
-                outgoing=(outgoing_body or "")[:4000],
-            )}],
-        )
-        text = next((b.text for b in resp.content if b.type == "text"), "")
-        out = json.loads(text)
-        if out.get("verdict") not in ("send", "block"):
-            return {"verdict": "send", "reason": "review-malformed"}
-        if (out["verdict"] == "block"
-                and _wrong_weekday_claim(out.get("reason"), now_phx)):
-            log.warning("review block ignored, wrong weekday: %s", out["reason"])
-            return {"verdict": "send", "reason": "review-wrong-weekday"}
-        return out
-    except Exception as e:  # noqa: BLE001
-        log.error("review_reply failed (failing open): %s", e)
+    out = _haiku_json(
+        REVIEW_PROMPT.format(
+            now=now_phx.strftime("%A, %B %d, %Y at %I:%M %p"),
+            calendar=_calendar_line(now_phx),
+            transcript=(transcript or "(none)")[:9000],
+            template=template or "unknown",
+            outgoing=(outgoing_body or "")[:4000],
+        ),
+        REVIEW_SCHEMA, 256, "review (failing open)")
+    if out is None:
         return {"verdict": "send", "reason": "review-error"}
+    if not isinstance(out, dict) or out.get("verdict") not in ("send", "block"):
+        return {"verdict": "send", "reason": "review-malformed"}
+    if (out["verdict"] == "block"
+            and _wrong_weekday_claim(out.get("reason"), now_phx)):
+        log.warning("review block ignored, wrong weekday: %s", out["reason"])
+        return {"verdict": "send", "reason": "review-wrong-weekday"}
+    return out
