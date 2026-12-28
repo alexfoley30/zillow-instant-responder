@@ -1,7 +1,11 @@
 # Zillow Instant Responder
 
-Sub-30-second auto-reply to new Zillow rental inquiries. This is the "instant layer."
-The existing 5-minute sweep stays as the "smart layer" for booking/calendar.
+Sub-30-second auto-reply to new Zillow rental inquiries, and every renter-facing send
+after it. Since the v2 single-writer rebuild this service owns the whole conversation —
+first replies, question answers, time parsing, booking, confirmations, counters, nudges
+(see the module docstring in `responder.py`). The Claude sweep is no longer the "smart
+layer" that books: it is a non-sending watchdog that POSTs `/reprocess` when it spots
+drift.
 
 ## How it works
 
@@ -14,13 +18,24 @@ New Zillow email lands in alex@azfoleyhomes.com
 Renter has a reply in a few seconds, 24/7, independent of Alex's Mac.
 ```
 
-No AI in the hot path = no token cost, no Anthropic key, dirt cheap to run.
-`responder.py` is pure Python standard library — no pip install, no build step.
+The reply path calls Haiku for classification and extraction only (`llm.py`); code, not
+the model, decides what gets sent. So `ANTHROPIC_API_KEY` is required, and token cost is
+small but not zero. There is a build step: `requirements.txt` pins six packages (firebase,
+firestore, anthropic, google-api-core, certifi, grpcio) and Render installs them.
 
 ## What's already done (by Claude)
 
-- `responder.py` — the full webhook receiver + reply logic (idempotent, secret-verified)
+- `responder.py` — webhook receiver + routing (idempotent, secret-verified)
+- `ledger.py` — Firestore create-once send locks; no lock, no send
+- `gmail_client.py` — Composio calls, thread fetch, `extract_event()`
+- `calendar_logic.py` — Google Calendar reads/writes for showings
+- `llm.py` — Haiku classify/extract micro-calls
+- `rules.py`, `templates.py`, `facts.py` — showing windows and agents, reply copy, fact sheet
+- `cron.py` — in-process ticker (label retries, stuck sends, 48h nudge, 3h showing reminder)
+- `website_lead.py` — Netlify form hook at `/hooks/website-lead/<token>`
+- `scripts/` — `application.py` (lease attribution), `shadow_dump.py`, `sync_facts.py`
 - `render.yaml` — one-file deploy config for Render
+- `tests/` — the regression suite (`python -m pytest -q`)
 - This runbook
 
 ## What only YOU can do (firm reasons)
@@ -59,23 +74,32 @@ The old key (`ck_7SYX8U2k...`) was pasted into a chat transcript, so treat it as
    - `AWAITING_RENTER_LABEL_ID` = `Label_1717014254813700027`  (zillow/awaiting-renter)
    - `HANDLED_LABEL_ID` = `Label_6932202305849666189`  (zillow/handled)
    - `WEBHOOK_SECRET` = make up a long random string; use the same value in Step 2's header
+   - `COMPOSIO_USER_ID` = your Composio user id
+   - `NEEDS_REPLY_LABEL_ID` = `Label_2252577853408309931`  (zillow/needs-reply)
+   - `ANTHROPIC_API_KEY` = your Anthropic key (Haiku classify/extract)
+   - `DRY_RUN` = `true` until cutover; `false` to go live
+   - Secret File `firebase-sa.json`, with `GOOGLE_APPLICATION_CREDENTIALS`
+     = `/etc/secrets/firebase-sa.json`
+   See `render.yaml` for the authoritative list.
 5. Deploy. Copy the live URL (e.g. `https://zillow-instant-responder.onrender.com`) and
    paste it into the Composio trigger from Step 2.
 
 ### Step 4 — Test
 
-Hit the URL in a browser — you should see `zillow-instant-responder ok` (health check).
+Hit the URL in a browser — you should see `zillow-pipeline ok (dry_run=true)` (health
+check). The `dry_run` flag echoes `DRY_RUN`, so this also tells you whether sends are live.
 Then send a test Zillow-style inquiry (or wait for a real one) and confirm a reply goes
 out in seconds and the thread gets the `zillow/awaiting-renter` label.
 
 ## Notes / honesty
 
 - The exact Composio v3 execute endpoint path and trigger payload shape can drift with
-  their API version. `responder.py` is defensive about payload shape, but if the first
+  their API version. The parser is defensive about payload shape, but if the first
   real trigger logs a parse miss, send Claude the logged payload and it'll adjust
-  `extract_event()` in one edit.
-- Once this is live and confirmed, the 5-minute sweep can be slowed to ~10-15 min (it's
-  now just a backstop for booking replies), cutting cost further. Tell Claude when ready.
+  `extract_event()` (in `gmail_client.py`, not `responder.py`) in one edit.
+- The sweep already runs at watchdog cadence (3x/day) rather than every 5 minutes, and it
+  sends nothing. Anything that must fire sooner than that — the 48h stale-lead nudge, the
+  3h showing reminder — lives in `cron.py` inside this service instead.
 - If you ever want to avoid the monthly host cost, the alternative is running this on an
   always-on office machine behind a Cloudflare Tunnel — more setup, Mac/office-dependent,
   but $0/mo. Ask Claude if you want that path instead.
