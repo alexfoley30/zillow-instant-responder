@@ -238,6 +238,34 @@ def test_offer_is_live_states():
     assert not responder._offer_is_live({}, now)
 
 
+def test_iso_dt_reads_stored_timestamps_including_naive_ones(monkeypatch):
+    """_iso_dt is the one parser behind _offer_is_live, _confirms_booking,
+    _future_proposals, _offered_start, _we_offered and _pick_proposed_slot.
+    A hand-edited naive timestamp used to raise TypeError the moment it was
+    compared with an aware `now`; each caller swallowed that and read the
+    offer as dead. Naive means Arizona - the only clock we store."""
+    now = _now()
+    aware = (now + timedelta(hours=5))
+    assert responder._iso_dt(aware.isoformat()) == aware
+    assert responder._iso_dt(None) is None
+    assert responder._iso_dt("") is None
+    assert responder._iso_dt("not a timestamp") is None
+    naive = aware.replace(tzinfo=None).isoformat()
+    assert responder._iso_dt(naive) == aware
+    assert responder._offer_is_live({"offered_start_iso": naive}, now)
+
+
+def test_future_slots_keeps_offer_order_and_drops_the_past():
+    now = _now()
+    soon = (now + timedelta(hours=2)).isoformat()
+    later = (now + timedelta(hours=4)).isoformat()
+    gone = (now - timedelta(hours=2)).isoformat()
+    doc = {"proposed_slots_iso": [later, gone, soon, "garbage"]}
+    assert [d.isoformat() for d in responder._future_proposals(doc, now)] == \
+        [later, soon]
+    assert responder._future_proposals({}, now) == []
+
+
 def test_affirmative_closer_is_a_yes_not_noise():
     for text in ("Sounds good!", "Perfect!", "Okay great."):
         assert responder._CLOSER_RE.match(text), text
