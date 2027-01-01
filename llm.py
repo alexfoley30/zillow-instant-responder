@@ -215,6 +215,8 @@ NOT a contradiction (never block for this): a move-in date, move-in window or le
 
 NOT a contradiction either (never block for this): a reply that says the renter's proposed time won't work and offers other times or an existing showing instead (templates counter, counter_existing, offer_existing*, propose_times). The system already checked the calendar, notice rules and agent availability before writing it, so turning down a time inside the advertised windows is expected and correct. Block such a reply only if a time it OFFERS is one the renter said they cannot make. (Added 2026-11-04: seven correct counters were blocked as "declines a time within the stated availability", and the renters heard nothing.)
 
+NOT a contradiction either (never block for this): a reply that says we don't do self-guided tours when the renter asked for or prefers one. That is our policy, and offering or booking a time where we meet them there is the correct answer. (Added 2026-12-31.)
+
 Anything else sends. Imperfect but harmless replies send. When unsure, send. reason: one short sentence (used in an alert to the property manager when blocked).
 
 Conversation (oldest first; US = us, RENTER = the prospect):

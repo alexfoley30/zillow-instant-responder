@@ -117,6 +117,42 @@ VIRTUAL_TOUR_LINE = ("We don't do live virtual tours, but I have a video "
                      "walkthrough of the home I can text you - what's the best "
                      "phone number to send it to?")
 
+# Self-guided tours: never (Alex 2026-12-31: "make sure that we reply that we
+# don't do self-guided tours"). Not one of the _RULES: it is asked alongside a
+# time ("5pm today! Will it be self guided?"), alongside other questions, and
+# with no question mark at all ("Self Guided Preferred"), so it is added to
+# whatever else the reply says. Lockbox and door code questions stay out on
+# purpose: a renter standing at the door needs Alex, not a policy.
+SELF_TOUR_LINE = ("We don't do self-guided tours, but we'd be happy to meet "
+                  "you there and show you the home.")
+
+_SELF_TOUR = re.compile(
+    r"\bself[-\s\u2010-\u2015]*(?:guid\w*|tour\w*|show\w*|view\w*|walk\w*|led)\b|"
+    r"\bun(?:guided|accompanied|escorted) (?:tour|showing|visit|viewing)|"
+    r"\b(?:tour|see|view|walk through) (?:it |there |(?:the|this|your) "
+    r"(?:home|house|place|property|unit) )?(?:on (?:my|our) own\b|ourselves\b|"
+    r"without (?:an? )?(?:agent|realtor|someone|anyone)\b)", re.IGNORECASE)
+_NEXT_QUESTION = re.compile(
+    r"\s+(?:and|also|plus)\s+(?=(?:is|are|do|does|can|could|what|how|when|where|"
+    r"will|would|also)\b)", re.IGNORECASE)
+
+
+def split_self_tour(text: str) -> tuple:
+    """(asked, rest): whether the renter asked about touring on their own, and
+    their message without that part, so their other questions still get
+    answered or escalated."""
+    asked, rest = False, []
+    for sentence in re.split(r"(?<=[.?!])\s+|\n+", text or ""):
+        q = sentence.rstrip().endswith("?")
+        for part in _NEXT_QUESTION.split(sentence):
+            if _SELF_TOUR.search(part):
+                asked = True
+            elif part.strip():
+                rest.append(part.strip() + (
+                    "?" if q and not part.rstrip().endswith("?") else ""))
+    return (True, " ".join(rest)) if asked else (False, text or "")
+
+
 REQUIREMENTS_LINE = ("The main thing we look for is income of roughly 3x the "
                      "monthly rent - beyond that, credit isn't an automatic "
                      "yes or no on its own, and the exact requirements come "

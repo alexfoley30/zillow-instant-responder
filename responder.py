@@ -206,6 +206,11 @@ def review_gate(thread_id: str, body: str, template: str,
 _HELD_BLOCKS = contextvars.ContextVar("held_review_blocks", default=None)
 
 
+# "We don't do self-guided tours" while a reply that asked about them is being
+# handled: _with_lead puts it at the top of whatever goes out (Alex 2026-12-31).
+_SELF_TOUR_LEAD = contextvars.ContextVar("self_tour_lead", default="")
+
+
 def _escalate_review_block(thread_id: str, reason: str, template: str):
     held = _HELD_BLOCKS.get()
     if held is not None:
@@ -223,6 +228,7 @@ def send_stage(thread_id: str, stage_key: str, relay: str, body: str,
                trigger_message_id: str = "") -> str:
     """The ONLY function that sends renter email. Wins the Firestore lock or
     does nothing. Returns 'sent' | 'shadowed' | 'skipped:<why>'."""
+    body = _with_lead(body)
     if (stage_key.startswith("first_reply") and T.APP_LINK not in body
             and T.SIGNATURE in body):
         # Alex 2026-11-12: "everyone gets an app, and a response, period".
@@ -455,15 +461,21 @@ def _handle_new_inquiry(thread_id, first_name, address, relay, renter_text,
     # question gets the ack line INLINE + a needs-you escalation. URL query
     # strings carry "?" so strip links before question detection.
     clean = re.sub(r"https?://\S+", "", renter_text or "")
-    has_q = "?" in clean
-    rule = facts.standing_rule_for(renter_text) if has_q else None
+    self_tour, rest = facts.split_self_tour(clean)
+    has_q = "?" in rest
+    rule = facts.standing_rule_for(
+        rest if self_tour else renter_text) if has_q else None
     answer = facts.ANSWER_LINES.get(rule) if rule else None
 
     now_az = datetime.now(AZ_TZ)
     cls = _classify_first_message(clean, now_az)
     ack = has_q and not answer
-    if ack and cls is not None and not cls.get("question_text"):
+    if ack and cls is not None and not facts.split_self_tour(
+            cls.get("question_text"))[1]:
         ack = False  # the only "?" was the tour ask itself ("free Wednesday?")
+    if self_tour:
+        first = answer or (T.QUESTION_ACK.strip() if ack else "")
+        answer = (first + "\n\n" if first else "") + facts.SELF_TOUR_LINE
     lead = T._lead_block(ack, answer)
     doc = {"renter_name": first_name, "property_address": address,
            "relay_email": relay}
@@ -520,7 +532,7 @@ def _handle_new_inquiry(thread_id, first_name, address, relay, renter_text,
             template += "+named_day"
         offered_iso, offered_event = None, ""
 
-    if answer:
+    if rule:
         template += f"+{rule}"
 
     ledger.create_thread(
@@ -577,6 +589,27 @@ def route_question(thread_id: str, first_name: str, address: str, relay: str,
     return "no-send:escalated"
 
 
+def _answer_self_tour(thread_id, doc, first_name, address, relay, message_id,
+                      ask_time=False, open_question="") -> str:
+    """Tell the renter we don't do self-guided tours. ask_time adds the "what
+    day" ask when no tour is booked or offered yet; open_question is whatever
+    else they asked that no standing rule answers, and still goes to Alex."""
+    if blocked_booking_guard(thread_id, first_name, address, "vague_time"):
+        return "no-send:blocked-address"
+    line = facts.SELF_TOUR_LINE
+    if (ask_time and doc.get("state") != ledger.BOOKED
+            and not _offer_is_live(doc, datetime.now(AZ_TZ))):
+        line += " What day and time works for you?"
+    result = send_stage(thread_id, f"reply__{message_id}", relay,
+                        T.fact_answer(first_name, line),
+                        [NEEDS_REPLY_LABEL] if open_question else [],
+                        [] if open_question else [NEEDS_REPLY_LABEL],
+                        {"template": "standing:self_tour"}, message_id)
+    if open_question:
+        needs_human(thread_id, first_name, address, open_question[:120])
+    return result
+
+
 def handle_negotiation(thread_id: str, first_name: str, relay: str,
                        message_id: str) -> str:
     doc = ledger.get_thread(thread_id) or {}
@@ -623,6 +656,11 @@ def blocked_booking_guard(thread_id: str, first_name: str, address: str,
 def handle_reply(thread_id: str, doc: dict, msgs: list, renter_text: str,
                  message_id: str) -> str:
     ctx = {}
+    # Said once per thread: a renter who pushes back after hearing it goes to
+    # Alex like any other question.
+    self_tour = facts.split_self_tour(renter_text)[0] and not any(
+        facts.SELF_TOUR_LINE in " ".join(gm.msg_body(m).split())
+        for m in msgs or [] if gm.is_from_alex(m))
 
     def _retry(template):
         if not ctx.get("relay"):
@@ -632,10 +670,23 @@ def handle_reply(thread_id: str, doc: dict, msgs: list, renter_text: str,
             ctx.get("cls"), renter_text, message_id, ctx.get("now_az"),
             stage=f"reply__{message_id}__retry", msgs=msgs)
 
-    return _with_block_retry(
-        lambda: _handle_reply(thread_id, doc, msgs, renter_text, message_id,
-                              ctx),
-        _retry)
+    token = _SELF_TOUR_LEAD.set(
+        facts.SELF_TOUR_LINE + "\n\n" if self_tour else "")
+    try:
+        out = _with_block_retry(
+            lambda: _handle_reply(thread_id, doc, msgs, renter_text,
+                                  message_id, ctx),
+            _retry)
+        # "Yes I'll be there! Is it self guided?" books nothing and used to
+        # send nothing; they still asked.
+        if self_tour and ctx.get("relay") and out in (
+                "no-send:benign", "no-send:booked-confirmation",
+                "no-send:needs-human"):
+            return _answer_self_tour(thread_id, doc, ctx["first_name"],
+                                     ctx["address"], ctx["relay"], message_id)
+        return out
+    finally:
+        _SELF_TOUR_LEAD.reset(token)
 
 
 def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
@@ -744,6 +795,18 @@ def _handle_reply(thread_id, doc, msgs, renter_text, message_id, ctx) -> str:
         return send_stage(thread_id, f"reply__{message_id}", relay,
                           T.as_is_reply(first_name), [AWAITING_LABEL], [],
                           {"template": "as_is"}, message_id)
+
+    if (intent == "question" and _SELF_TOUR_LEAD.get()
+            and _expand_candidates(cls, now_az)):
+        intent = "propose_time"  # "Friday at 2? Is it self guided?" books Friday
+    if intent == "question" and _SELF_TOUR_LEAD.get():
+        rest = facts.split_self_tour(renter_text)[1]
+        if "?" not in rest or not facts.standing_rule_for(rest):
+            return _answer_self_tour(
+                thread_id, doc, first_name, address, relay, message_id,
+                ask_time=True, open_question=rest if "?" in rest else "")
+        return route_question(thread_id, first_name, address, relay, rest,
+                              message_id)
 
     if intent == "question":
         return route_question(thread_id, first_name, address, relay,
@@ -1192,9 +1255,9 @@ def book_accepted_offer(thread_id, doc, first_name, address, relay, message_id) 
         ledger.write_shadow(thread_id, stage, {
             "would_calendar": {"fold": True, "event_id": event_id,
                                "renter": first_name},
-            "would_body": T.booking_confirmation(
+            "would_body": _with_lead(T.booking_confirmation(
                 first_name, address, existing["when_human"], agent_name,
-                gate_code=gate_code_for(address)),
+                gate_code=gate_code_for(address))),
         })
         return "shadowed"
 
@@ -1209,9 +1272,9 @@ def book_accepted_offer(thread_id, doc, first_name, address, relay, message_id) 
         if not ledger.takeover_send(thread_id, stage):
             return "skipped:takeover-lost"
 
-    body = T.booking_confirmation(first_name, address,
-                                  existing["when_human"], agent_name,
-                                  gate_code=gate_code_for(address))
+    body = _with_lead(T.booking_confirmation(
+        first_name, address, existing["when_human"], agent_name,
+        gate_code=gate_code_for(address)))
     ok, why = review_gate(thread_id, body, "booking_fold")
     if not ok:
         ledger.mark_failed(thread_id, stage, f"review-blocked: {why}")
@@ -1390,10 +1453,14 @@ def _day_reason(d, now_az) -> str | None:
     return f"{d.strftime('%A')} is already booked up on my end."
 
 
-def _with_lead(body: str, lead: str) -> str:
-    """Put a first reply's lead-in (standing-rule answer or question ack) right
-    after the greeting, so a first message still gets ONE email."""
-    return body.replace("\n\n", "\n\n" + lead, 1) if lead else body
+def _with_lead(body: str, lead: str = "") -> str:
+    """Put a lead-in right after the greeting, so one message still gets ONE
+    email: a first reply's standing-rule answer or question ack, or the
+    self-guided tour answer on any later reply. Never added twice."""
+    lead = lead or _SELF_TOUR_LEAD.get()
+    if not lead or lead.strip() in body:
+        return body
+    return body.replace("\n\n", "\n\n" + lead, 1)
 
 
 _CLOCK_IN_TEXT = re.compile(
